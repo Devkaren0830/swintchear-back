@@ -1,0 +1,107 @@
+import mysql from "mysql2/promise";
+import dotenv from "dotenv";
+import Utils_DB from "../utils/utils_db.js";
+
+dotenv.config();
+
+// Pool de conexiones — reutiliza conexiones en lugar de abrir una nueva por cada query
+const pool = mysql.createPool({
+  host: process.env.DB_HOST || "localhost",
+  port: process.env.DB_PORT || 3306,
+  user: process.env.DB_USER,
+  password: process.env.DB_PASSWORD,
+  database: process.env.DB_NAME,
+  waitForConnections: true,
+  connectionLimit: 10, // máximo de conexiones simultáneas
+  queueLimit: 0, // sin límite en la cola de espera
+});
+
+const tables = async () => {
+  const db = new Utils_DB(pool);
+
+  // Tabla de usuarios
+  await db.peticion(
+    "CREATE_TABLE",
+    "Users",
+    `id INT AUTO_INCREMENT PRIMARY KEY,
+    phone VARCHAR(20) NOT NULL UNIQUE,
+    otp_code TEXT DEFAULT NULL,
+    account_status ENUM('pending', 'active', 'blocked') DEFAULT 'pending',
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    name VARCHAR(255) DEFAULT NULL,
+    last_seen TIMESTAMP NULL DEFAULT NULL`,
+  );
+
+  // Tabla de mensajes del chat
+  await db.peticion(
+    "CREATE_TABLE",
+    "Messages",
+    `id INT AUTO_INCREMENT PRIMARY KEY,
+    sender_phone VARCHAR(20) NOT NULL,
+    receiver_phone VARCHAR(20) NOT NULL,
+    text TEXT NOT NULL,
+    type VARCHAR(20) DEFAULT 'text',
+    audio TEXT DEFAULT NULL,
+    images JSON DEFAULT NULL,
+    videos JSON DEFAULT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP`,
+  );
+
+  // Tabla de contactos guardados
+  await db.peticion(
+    "CREATE_TABLE",
+    "Contacts",
+    `id INT AUTO_INCREMENT PRIMARY KEY,
+    user_phone VARCHAR(20) NOT NULL,
+    contact_phone VARCHAR(20) NOT NULL,
+    contact_name VARCHAR(255) NOT NULL,
+    workspace VARCHAR(50) DEFAULT 'personal',
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE KEY unique_user_contact (user_phone, contact_phone)`,
+  );
+
+  // Tabla de configuración de notificaciones por workspace
+  await db.peticion(
+    "CREATE_TABLE",
+    "NotificationSettings",
+    `id INT AUTO_INCREMENT PRIMARY KEY,
+    user_phone VARCHAR(20) NOT NULL,
+    workspace VARCHAR(50) NOT NULL,
+    enabled TINYINT(1) DEFAULT 1,
+    days VARCHAR(64) DEFAULT 'mon,tue,wed,thu,fri,sat,sun',
+    start_time VARCHAR(5) DEFAULT '00:00',
+    end_time VARCHAR(5) DEFAULT '23:59',
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    UNIQUE KEY unique_user_workspace (user_phone, workspace)`,
+  );
+
+  // Tabla de respuestas rápidas personalizadas
+  await db.peticion(
+    "CREATE_TABLE",
+    "QuickReplies",
+    `id INT AUTO_INCREMENT PRIMARY KEY,
+    user_phone VARCHAR(20) NOT NULL,
+    emoji VARCHAR(10) DEFAULT '💬',
+    text TEXT NOT NULL,
+    workspace VARCHAR(50) DEFAULT 'general',
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (user_phone) REFERENCES Users(phone) ON DELETE CASCADE`,
+  );
+
+  console.log("✅ Tablas verificadas/creadas correctamente");
+};
+// Verificar la conexión al iniciar
+pool
+  .getConnection()
+  .then((conn) => {
+    tables();
+    console.log("✅ MySQL conectado correctamente →", process.env.DB_NAME);
+    conn.release(); // liberar la conexión de vuelta al pool
+  })
+  .catch((err) => {
+    console.error("❌ Error al conectar con MySQL:", err.message);
+    process.exit(1); // detener el servidor si no hay BD
+  });
+
+export default pool;
