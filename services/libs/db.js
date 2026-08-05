@@ -14,6 +14,10 @@ const pool = mysql.createPool({
   waitForConnections: true,
   connectionLimit: 10, // máximo de conexiones simultáneas
   queueLimit: 0, // sin límite en la cola de espera
+  // 🔽 ESTA ES LA PARTE CLAVE 🔽
+  ssl: {
+    rejectUnauthorized: true,
+  },
 });
 
 const tables = async () => {

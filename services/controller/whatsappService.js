@@ -1,4 +1,5 @@
 import dotenv from "dotenv";
+import nodemailer from "nodemailer";
 import pool from "../libs/db.js";
 import Utils_DB from "../utils/utils_db.js";
 import { generateToken } from "../libs/jwt.js";
@@ -11,6 +12,157 @@ function generateOTP() {
 }
 
 /**
+ * Envía el OTP por correo electrónico usando Nodemailer.
+ * Requiere SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS en .env
+ */
+async function sendOTPByEmail(email, code, fullPhone) {
+  const host = process.env.SMTP_HOST;
+  const port = process.env.SMTP_PORT || 587;
+  const user = process.env.SMTP_USER;
+  const pass = process.env.SMTP_PASS;
+
+  if (!host || !user || !pass) {
+    console.log(
+      `📧 [Email Simulado] OTP para ${fullPhone} (${email}): [ ${code} ]`,
+    );
+    return;
+  }
+
+  const transporter = nodemailer.createTransport({
+    service: "gmail",
+    auth: { user, pass },
+  });
+
+  await transporter.sendMail({
+    from: `"Switchear" <${user}>`,
+    to: email,
+    subject: `🔐 Tu código de verificación Switchear: ${code}`,
+    html: `
+      <div style="font-family:'Segoe UI',Arial,sans-serif;max-width:480px;margin:0 auto;background:#0f172a;border-radius:16px;padding:40px 32px;color:#e2e8f0;">
+        <div style="text-align:center;margin-bottom:24px;">
+          <h1 style="color:#10b981;font-size:28px;margin:0;">Switchear</h1>
+          <p style="color:#94a3b8;font-size:13px;margin-top:4px;text-transform:uppercase;letter-spacing:2px;">Verificación de cuenta</p>
+        </div>
+        <p style="font-size:15px;line-height:1.6;color:#cbd5e1;">
+          Hola, tu código de verificación para el número <strong style="color:#10b981;">${fullPhone}</strong> es:
+        </p>
+        <div style="text-align:center;margin:28px 0;">
+          <span style="display:inline-block;background:linear-gradient(135deg,#10b981,#06b6d4);color:white;font-size:36px;font-weight:800;letter-spacing:12px;padding:16px 32px;border-radius:12px;box-shadow:0 4px 20px rgba(16,185,129,0.3);">${code}</span>
+        </div>
+        <p style="font-size:13px;color:#94a3b8;text-align:center;">
+          Este código expira en <strong>5 minutos</strong>. No lo compartas con nadie.
+        </p>
+        <hr style="border:none;border-top:1px solid #1e293b;margin:24px 0;">
+        <p style="font-size:11px;color:#64748b;text-align:center;">
+          Si no solicitaste este código, ignora este mensaje.<br/>
+          © 2026 Switchear Inc.
+        </p>
+      </div>
+    `,
+  });
+
+  console.log(`📧 [Email] OTP enviado a ${email} para ${fullPhone}`);
+}
+
+/**
+ * Envía el OTP por Telegram usando la Bot API.
+ * Requiere TELEGRAM_BOT_TOKEN y TELEGRAM_CHAT_ID en .env
+ */
+async function sendOTPByTelegram(code, fullPhone) {
+  const botToken = process.env.TELEGRAM_BOT_TOKEN;
+  const chatId = process.env.TELEGRAM_CHAT_ID;
+
+  if (!botToken || !chatId) {
+    console.log(`✈️ [Telegram Simulado] OTP para ${fullPhone}: [ ${code} ]`);
+    return;
+  }
+
+  const message = `🔐 *Switchear — Código de Verificación*\n\nTu código para el número \`${fullPhone}\` es:\n\n🔑 *${code}*\n\n⏳ _Expira en 5 minutos_`;
+
+  try {
+    await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        chat_id: chatId,
+        text: message,
+        parse_mode: "Markdown",
+      }),
+    });
+    console.log(`✈️ [Telegram] OTP enviado a chat ${chatId} para ${fullPhone}`);
+  } catch (err) {
+    console.error("❌ [Telegram] Error al enviar:", err.message);
+    console.log(`✈️ [Telegram Fallback] OTP para ${fullPhone}: [ ${code} ]`);
+  }
+}
+
+/**
+ * Envía el OTP por WhatsApp (console / Twilio).
+ */
+async function sendOTPByWhatsApp(code, fullPhone) {
+  // Si Twilio está configurado, se envía por ahí
+  const accountSid = process.env.TWILIO_ACCOUNT_SID;
+  const authToken = process.env.TWILIO_AUTH_TOKEN;
+  const twilioNumber = process.env.TWILIO_WHATSAPP_NUMBER;
+
+  if (
+    accountSid &&
+    authToken &&
+    twilioNumber &&
+    accountSid !== "your_twilio_account_sid_here"
+  ) {
+    try {
+      const url = `https://api.twilio.com/2010-04-01/Accounts/${accountSid}/Messages.json`;
+      const body = new URLSearchParams({
+        From: `whatsapp:${twilioNumber}`,
+        To: `whatsapp:${fullPhone}`,
+        Body: `🔐 Tu código de verificación Switchear es: *${code}*\n\nExpira en 5 minutos. No lo compartas.`,
+      });
+
+      try {
+        const response = await fetch(url, {
+          method: "POST",
+          headers: {
+            Authorization:
+              "Basic " +
+              Buffer.from(`${accountSid}:${authToken}`).toString("base64"),
+            "Content-Type": "application/x-www-form-urlencoded",
+          },
+          body,
+        });
+
+        const data = await response.json();
+
+        // Si Twilio devolvió un status de error (ej: 400, 401, 404)
+        if (!response.ok) {
+          console.error("❌ Error de Twilio:", data.message || data);
+          return;
+        }
+
+        console.log(
+          `📱 [WhatsApp/Twilio] OTP enviado con éxito. Message SID: ${data.sid}`,
+        );
+        return;
+      } catch (err) {
+        // Errores de red o de ejecución
+        console.error(
+          "❌ Error de red o al procesar la petición:",
+          err.message,
+        );
+      }
+
+      console.log(`📱 [WhatsApp/Twilio] OTP enviado a ${fullPhone}`);
+      return;
+    } catch (err) {
+      console.error("❌ [Twilio] Error al enviar:", err.message);
+    }
+  }
+
+  // Fallback: imprimir en consola
+  console.log(`\n📱 [WhatsApp] OTP para ${fullPhone}: [ ${code} ]\n`);
+}
+
+/**
  * Service to handle WhatsApp OTP authentication.
  */
 class WhatsAppService {
@@ -18,16 +170,28 @@ class WhatsAppService {
 
   /**
    * POST /api/send-otp
-   * Registra o actualiza el usuario con un nuevo OTP y lo imprime en consola.
+   * Registra o actualiza el usuario con un nuevo OTP.
+   * Acepta `deliveryMethod` para elegir el canal: "whatsapp" | "telegram" | "email"
+   * Si es "email", también requiere el campo `email`.
    */
   async sendOTP(req, res) {
     try {
-      const { phoneNumber, countryCode } = req.body;
+      const { phoneNumber, countryCode, deliveryMethod, email } = req.body;
 
       if (!phoneNumber || !countryCode) {
         return res.status(400).json({
           success: false,
           message: "phoneNumber y countryCode son requeridos",
+        });
+      }
+
+      const method = deliveryMethod || "whatsapp";
+
+      // Validar email si el método es correo
+      if (method === "email" && !email) {
+        return res.status(400).json({
+          success: false,
+          message: "El correo electrónico es requerido para envío por email",
         });
       }
 
@@ -53,12 +217,33 @@ class WhatsAppService {
         await this._db.insert("Users", { phone: fullPhone, otp_code: otpData });
       }
 
-      // Proveedor "console" — imprime el código en terminal
-      console.log(`\n📱 OTP para ${fullPhone}: [ ${code} ]\n`);
+      // Enviar según el método seleccionado
+      switch (method) {
+        case "telegram":
+          await sendOTPByTelegram(code, fullPhone);
+          break;
+        case "email":
+          await sendOTPByEmail(email, code, fullPhone);
+          break;
+        case "whatsapp":
+        default:
+          await sendOTPByWhatsApp(code, fullPhone);
+          break;
+      }
+
+      // Siempre imprimir en consola como respaldo
+      console.log(`\n📱 OTP para ${fullPhone}: [ ${code} ] (via ${method})\n`);
+
+      const methodLabels = {
+        whatsapp: "WhatsApp",
+        telegram: "Telegram",
+        email: "correo electrónico",
+      };
 
       return res.status(200).json({
         success: true,
-        message: "Código enviado correctamente",
+        message: `Código enviado correctamente por ${methodLabels[method] || method}`,
+        deliveryMethod: method,
       });
     } catch (error) {
       console.error("sendOTP error:", error);
@@ -366,12 +551,10 @@ class WhatsAppService {
         .json({ success: true, notificationSettings: settings });
     } catch (error) {
       console.error("getNotificationSettings error:", error);
-      return res
-        .status(500)
-        .json({
-          success: false,
-          message: "Error al obtener la configuración de notificaciones.",
-        });
+      return res.status(500).json({
+        success: false,
+        message: "Error al obtener la configuración de notificaciones.",
+      });
     }
   }
 
@@ -428,12 +611,10 @@ class WhatsAppService {
       });
     } catch (error) {
       console.error("saveNotificationSettings error:", error);
-      return res
-        .status(500)
-        .json({
-          success: false,
-          message: "Error al guardar la configuración de notificaciones.",
-        });
+      return res.status(500).json({
+        success: false,
+        message: "Error al guardar la configuración de notificaciones.",
+      });
     }
   }
 
@@ -454,12 +635,10 @@ class WhatsAppService {
       return res.status(200).json({ success: true, quickReplies: rows });
     } catch (error) {
       console.error("getQuickReplies error:", error);
-      return res
-        .status(500)
-        .json({
-          success: false,
-          message: "Error al obtener respuestas rápidas.",
-        });
+      return res.status(500).json({
+        success: false,
+        message: "Error al obtener respuestas rápidas.",
+      });
     }
   }
 
@@ -493,12 +672,10 @@ class WhatsAppService {
       });
     } catch (error) {
       console.error("saveQuickReply error:", error);
-      return res
-        .status(500)
-        .json({
-          success: false,
-          message: "Error al guardar respuesta rápida.",
-        });
+      return res.status(500).json({
+        success: false,
+        message: "Error al guardar respuesta rápida.",
+      });
     }
   }
 
@@ -524,12 +701,10 @@ class WhatsAppService {
         .json({ success: true, message: "Eliminada correctamente." });
     } catch (error) {
       console.error("deleteQuickReply error:", error);
-      return res
-        .status(500)
-        .json({
-          success: false,
-          message: "Error al eliminar respuesta rápida.",
-        });
+      return res.status(500).json({
+        success: false,
+        message: "Error al eliminar respuesta rápida.",
+      });
     }
   }
 }
