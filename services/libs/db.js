@@ -4,20 +4,25 @@ import Utils_DB from "../utils/utils_db.js";
 
 dotenv.config();
 
+// Detectamos si estamos en producción (ej. desplegado en Render/Railway)
+const isProduction = process.env.NODE_ENV === "production";
+
 // Pool de conexiones — reutiliza conexiones en lugar de abrir una nueva por cada query
 const pool = mysql.createPool({
-  host: process.env.DB_HOST || "localhost",
-  port: process.env.DB_PORT || 3306,
-  user: process.env.DB_USER,
-  password: process.env.DB_PASSWORD,
-  database: process.env.DB_NAME,
+  host: isProduction ? process.env.DB_HOST : "localhost",
+  port: isProduction ? process.env.DB_PORT : 3306,
+  user: isProduction ? process.env.DB_USER : "root", 
+  password: isProduction ? process.env.DB_PASSWORD : "123456", 
+  database: isProduction ? process.env.DB_NAME : "Swinchear", 
   waitForConnections: true,
   connectionLimit: 10, // máximo de conexiones simultáneas
   queueLimit: 0, // sin límite en la cola de espera
-  // 🔽 ESTA ES LA PARTE CLAVE 🔽
-  ssl: {
-    rejectUnauthorized: true,
-  },
+  // Solo aplicamos SSL si estamos en producción
+  ...(isProduction && {
+    ssl: {
+      rejectUnauthorized: true,
+    },
+  }),
 });
 
 const tables = async () => {
