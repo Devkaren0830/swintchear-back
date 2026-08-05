@@ -21,8 +21,9 @@ const ORIGINS = [
   "http://127.0.0.1:5173",
   "capacitor://localhost",
   "http://localhost",
-  'http://192.168.1.80:4000',       // Tu IP local actual
-  'http://192.168.1.80'
+  "http://192.168.1.80:4000", // Tu IP local actual
+  "http://192.168.1.80",
+  "https://swintchear-front.vercel.app",
 ];
 
 if (process.env.FRONTEND_URL) {
