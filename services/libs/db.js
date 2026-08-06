@@ -38,8 +38,18 @@ const tables = async () => {
     account_status ENUM('pending', 'active', 'blocked') DEFAULT 'pending',
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     name VARCHAR(255) DEFAULT NULL,
+    profile_pic TEXT DEFAULT NULL,
     last_seen TIMESTAMP NULL DEFAULT NULL`,
   );
+
+  // Asegurarnos de añadir la columna profile_pic en tablas existentes (ignora el error si ya existe)
+  try {
+    const conn = await pool.getConnection();
+    await conn.query("ALTER TABLE Users ADD COLUMN profile_pic TEXT DEFAULT NULL;");
+    conn.release();
+  } catch (err) {
+    // Si la columna ya existe, MySQL arrojará un error que ignoramos de manera segura
+  }
 
   // Tabla de mensajes del chat
   await db.peticion(

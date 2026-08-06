@@ -38,9 +38,21 @@ router.post("/transcribe", async (req, res) => {
 
 // ── Rutas protegidas (requieren JWT válido) ─────────────────────
 // Valida el token y devuelve los datos del usuario actual
-router.get("/me", checkToken, (req, res) => {
-  res.json({ success: true, user: req.user });
+router.get("/me", checkToken, async (req, res) => {
+  try {
+    const users = await svc._db.select("Users", { phone: req.user.phone });
+    if (users.length > 0) {
+      const dbUser = users[0];
+      req.user.profile_pic = dbUser.profile_pic;
+      req.user.name = dbUser.name;
+    }
+    res.json({ success: true, user: req.user });
+  } catch (error) {
+    res.json({ success: true, user: req.user });
+  }
 });
+
+router.post("/profile/picture", checkToken, (req, res) => svc.updateProfilePicture(req, res));
 
 router.get("/contacts", checkToken, (req, res) => svc.getContacts(req, res));
 router.post("/contacts/check", checkToken, (req, res) =>

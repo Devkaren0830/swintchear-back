@@ -3,6 +3,7 @@ import nodemailer from "nodemailer";
 import pool from "../libs/db.js";
 import Utils_DB from "../utils/utils_db.js";
 import { generateToken } from "../libs/jwt.js";
+import { isValidPhoneNumber } from "libphonenumber-js";
 
 dotenv.config();
 
@@ -29,10 +30,14 @@ async function sendOTPByEmail(email, code, fullPhone) {
   }
 
   const transporter = nodemailer.createTransport({
-    service: "gmail",
-    auth: { user, pass },
+    host: host,
+    port: port,
+    secure: true,
+    auth: {
+      user: user,
+      pass: pass,
+    },
   });
-
   await transporter.sendMail({
     from: `"Switchear" <${user}>`,
     to: email,
@@ -196,6 +201,14 @@ class WhatsAppService {
       }
 
       const fullPhone = `${countryCode}${phoneNumber}`;
+
+      if (!isValidPhoneNumber(fullPhone)) {
+        return res.status(400).json({
+          success: false,
+          message: "El número de teléfono ingresado no es válido para ese país.",
+        });
+      }
+
       const code = generateOTP();
       const otpData = JSON.stringify({
         code,
@@ -410,7 +423,17 @@ class WhatsAppService {
       }
 
       // Limpiar espacios o guiones
-      const cleanPhone = phone.replace(/[\s\-\(\)]/g, "");
+      let cleanPhone = phone.replace(/[\s\-\(\)]/g, "");
+      if (!cleanPhone.startsWith("+")) {
+        cleanPhone = "+" + cleanPhone;
+      }
+
+      if (!isValidPhoneNumber(cleanPhone)) {
+        return res.status(400).json({
+          success: false,
+          message: "El formato del número de teléfono ingresado no es válido.",
+        });
+      }
 
       const [rows] = await pool.execute(
         `SELECT u.id, u.phone, u.name AS user_name, c.contact_name, u.account_status 
@@ -705,6 +728,27 @@ class WhatsAppService {
         success: false,
         message: "Error al eliminar respuesta rápida.",
       });
+    }
+  }
+  async updateProfilePicture(req, res) {
+    try {
+      const { imageBase64 } = req.body;
+      const currentUserPhone = req.user.phone;
+
+      if (!imageBase64) {
+        return res.status(400).json({ success: false, message: "Imagen requerida" });
+      }
+
+      // Re-import locally to avoid top-level import conflicts if it's missing
+      const { uploadImage } = await import("../utils/cloudinaryUpload.js");
+      const imageUrl = await uploadImage(imageBase64);
+      
+      await this._db.update("Users", { profile_pic: imageUrl }, { phone: currentUserPhone });
+
+      return res.status(200).json({ success: true, profile_pic: imageUrl });
+    } catch (error) {
+      console.error("updateProfilePicture error:", error);
+      return res.status(500).json({ success: false, message: "Error al subir la imagen" });
     }
   }
 }
