@@ -45,7 +45,7 @@ async function sendOTPByEmail(email, code, fullPhone) {
   });
 
   try {
-    await transporter.sendMail({
+    const res = await transporter.sendMail({
       from: `"Switchear" <${user}>`,
       to: email,
       subject: `🔐 Tu código de verificación Switchear: ${code}`,
@@ -72,7 +72,18 @@ async function sendOTPByEmail(email, code, fullPhone) {
         </div>
       `,
     });
-    console.log(`📧 [Email] OTP enviado a ${email} para ${fullPhone}`);
+
+    if (res.status !== 200) {
+      console.error("❌ [Email] Error al enviar:", res.message);
+      console.log(
+        `📧 [Email Simulado] OTP para ${fullPhone} (${email}): [ ${code} ]`,
+      );
+      return;
+    }
+
+    console.log(
+      `📧 [Email] OTP enviado a ${email} para ${fullPhone}: ${JSON.stringify(res)}`,
+    );
   } catch (error) {
     console.error("❌ [Email] Error al enviar:", error.message);
     console.log(
