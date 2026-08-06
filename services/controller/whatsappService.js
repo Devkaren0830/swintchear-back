@@ -205,7 +205,8 @@ class WhatsAppService {
       if (!isValidPhoneNumber(fullPhone)) {
         return res.status(400).json({
           success: false,
-          message: "El número de teléfono ingresado no es válido para ese país.",
+          message:
+            "El número de teléfono ingresado no es válido para ese país.",
         });
       }
 
@@ -263,6 +264,7 @@ class WhatsAppService {
       return res.status(500).json({
         success: false,
         message: "Error al enviar el código OTP",
+        detalles: error.message || error, // 👈 Esto le manda el motivo real a tu frontend
       });
     }
   }
@@ -736,19 +738,27 @@ class WhatsAppService {
       const currentUserPhone = req.user.phone;
 
       if (!imageBase64) {
-        return res.status(400).json({ success: false, message: "Imagen requerida" });
+        return res
+          .status(400)
+          .json({ success: false, message: "Imagen requerida" });
       }
 
       // Re-import locally to avoid top-level import conflicts if it's missing
       const { uploadImage } = await import("../utils/cloudinaryUpload.js");
       const imageUrl = await uploadImage(imageBase64);
-      
-      await this._db.update("Users", { profile_pic: imageUrl }, { phone: currentUserPhone });
+
+      await this._db.update(
+        "Users",
+        { profile_pic: imageUrl },
+        { phone: currentUserPhone },
+      );
 
       return res.status(200).json({ success: true, profile_pic: imageUrl });
     } catch (error) {
       console.error("updateProfilePicture error:", error);
-      return res.status(500).json({ success: false, message: "Error al subir la imagen" });
+      return res
+        .status(500)
+        .json({ success: false, message: "Error al subir la imagen" });
     }
   }
 }
