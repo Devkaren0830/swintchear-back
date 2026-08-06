@@ -29,44 +29,57 @@ async function sendOTPByEmail(email, code, fullPhone) {
     return;
   }
 
+  // Convierte el puerto a número para evitar problemas
+  const portNum = Number(port);
+
   const transporter = nodemailer.createTransport({
     host: host,
-    port: port,
-    secure: true,
+    port: portNum,
+    secure: portNum === 465, // 👈 true solo si es 465, false para 587 o 25
     auth: {
       user: user,
       pass: pass,
     },
-  });
-  await transporter.sendMail({
-    from: `"Switchear" <${user}>`,
-    to: email,
-    subject: `🔐 Tu código de verificación Switchear: ${code}`,
-    html: `
-      <div style="font-family:'Segoe UI',Arial,sans-serif;max-width:480px;margin:0 auto;background:#0f172a;border-radius:16px;padding:40px 32px;color:#e2e8f0;">
-        <div style="text-align:center;margin-bottom:24px;">
-          <h1 style="color:#10b981;font-size:28px;margin:0;">Switchear</h1>
-          <p style="color:#94a3b8;font-size:13px;margin-top:4px;text-transform:uppercase;letter-spacing:2px;">Verificación de cuenta</p>
-        </div>
-        <p style="font-size:15px;line-height:1.6;color:#cbd5e1;">
-          Hola, tu código de verificación para el número <strong style="color:#10b981;">${fullPhone}</strong> es:
-        </p>
-        <div style="text-align:center;margin:28px 0;">
-          <span style="display:inline-block;background:linear-gradient(135deg,#10b981,#06b6d4);color:white;font-size:36px;font-weight:800;letter-spacing:12px;padding:16px 32px;border-radius:12px;box-shadow:0 4px 20px rgba(16,185,129,0.3);">${code}</span>
-        </div>
-        <p style="font-size:13px;color:#94a3b8;text-align:center;">
-          Este código expira en <strong>5 minutos</strong>. No lo compartas con nadie.
-        </p>
-        <hr style="border:none;border-top:1px solid #1e293b;margin:24px 0;">
-        <p style="font-size:11px;color:#64748b;text-align:center;">
-          Si no solicitaste este código, ignora este mensaje.<br/>
-          © 2026 Switchear Inc.
-        </p>
-      </div>
-    `,
+    // Opcional: evita que se quede colgado eternamente si el SMTP no responde
+    connectionTimeout: 5000,
   });
 
-  console.log(`📧 [Email] OTP enviado a ${email} para ${fullPhone}`);
+  try {
+    await transporter.sendMail({
+      from: `"Switchear" <${user}>`,
+      to: email,
+      subject: `🔐 Tu código de verificación Switchear: ${code}`,
+      html: `
+        <div style="font-family:'Segoe UI',Arial,sans-serif;max-width:480px;margin:0 auto;background:#0f172a;border-radius:16px;padding:40px 32px;color:#e2e8f0;">
+          <div style="text-align:center;margin-bottom:24px;">
+            <h1 style="color:#10b981;font-size:28px;margin:0;">Switchear</h1>
+            <p style="color:#94a3b8;font-size:13px;margin-top:4px;text-transform:uppercase;letter-spacing:2px;">Verificación de cuenta</p>
+          </div>
+          <p style="font-size:15px;line-height:1.6;color:#cbd5e1;">
+            Hola, tu código de verificación para el número <strong style="color:#10b981;">${fullPhone}</strong> es:
+          </p>
+          <div style="text-align:center;margin:28px 0;">
+            <span style="display:inline-block;background:linear-gradient(135deg,#10b981,#06b6d4);color:white;font-size:36px;font-weight:800;letter-spacing:12px;padding:16px 32px;border-radius:12px;box-shadow:0 4px 20px rgba(16,185,129,0.3);">${code}</span>
+          </div>
+          <p style="font-size:13px;color:#94a3b8;text-align:center;">
+            Este código expira en <strong>5 minutos</strong>. No lo compartas con nadie.
+          </p>
+          <hr style="border:none;border-top:1px solid #1e293b;margin:24px 0;">
+          <p style="font-size:11px;color:#64748b;text-align:center;">
+            Si no solicitaste este código, ignora este mensaje.<br/>
+            © 2026 Switchear Inc.
+          </p>
+        </div>
+      `,
+    });
+    console.log(`📧 [Email] OTP enviado a ${email} para ${fullPhone}`);
+  } catch (error) {
+    console.error("❌ [Email] Error al enviar:", error.message);
+    console.log(
+      `📧 [Email Simulado] OTP para ${fullPhone} (${email}): [ ${code} ]`,
+    );
+    return;
+  }
 }
 
 /**
