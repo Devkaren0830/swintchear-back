@@ -35,13 +35,13 @@ async function sendOTPByEmail(email, code, fullPhone) {
   const transporter = nodemailer.createTransport({
     host: host,
     port: portNum,
-    secure: portNum === 465, // 👈 true solo si es 465, false para 587 o 25
+    secure: portNum === 465,
+    family: 4, // 👈 ESTO ES LA CLAVE: Fuerza a usar IPv4 en lugar de IPv6
     auth: {
       user: user,
       pass: pass,
     },
-    // Opcional: evita que se quede colgado eternamente si el SMTP no responde
-    connectionTimeout: 5000,
+    connectionTimeout: 10000,
   });
 
   try {
