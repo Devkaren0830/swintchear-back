@@ -18,7 +18,7 @@ function generateOTP() {
  */
 async function sendOTPByEmail(email, code, fullPhone) {
   const host = process.env.SMTP_HOST;
-  const port = process.env.SMTP_PORT || 587;
+  const port = process.env.SMTP_PORT;
   const user = process.env.SMTP_USER;
   const pass = process.env.SMTP_PASS;
 
@@ -33,15 +33,15 @@ async function sendOTPByEmail(email, code, fullPhone) {
   const portNum = Number(port);
 
   const transporter = nodemailer.createTransport({
-    host: host,
-    port: portNum,
-    secure: portNum === 465,
-    family: 4, // 👈 ESTO ES LA CLAVE: Fuerza a usar IPv4 en lugar de IPv6
+    host: host || "smtp.gmail.com",
+    port: portNum || 465, // 👈 Cambiar a 465
+    secure: true, // 👈 Forzar true para 465
+    family: 4, // 👈 Mantiene la forzosa de IPv4
     auth: {
-      user: user,
-      pass: pass,
+      user,
+      pass, // Recuerda usar Contraseña de Aplicación si es Gmail
     },
-    connectionTimeout: 10000,
+    connectionTimeout: 15000, // Darle 15 segundos antes de abortar
   });
 
   try {
