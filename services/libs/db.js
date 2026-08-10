@@ -11,9 +11,9 @@ const isProduction = process.env.NODE_ENV === "production";
 const pool = mysql.createPool({
   host: isProduction ? process.env.DB_HOST : "localhost",
   port: isProduction ? process.env.DB_PORT : 3306,
-  user: isProduction ? process.env.DB_USER : "root", 
-  password: isProduction ? process.env.DB_PASSWORD : "123456", 
-  database: isProduction ? process.env.DB_NAME : "Swinchear", 
+  user: isProduction ? process.env.DB_USER : "root",
+  password: isProduction ? process.env.DB_PASSWORD : "123456",
+  database: isProduction ? process.env.DB_NAME : "Swinchear",
   waitForConnections: true,
   connectionLimit: 10, // máximo de conexiones simultáneas
   queueLimit: 0, // sin límite en la cola de espera
@@ -45,7 +45,9 @@ const tables = async () => {
   // Asegurarnos de añadir la columna profile_pic en tablas existentes (ignora el error si ya existe)
   try {
     const conn = await pool.getConnection();
-    await conn.query("ALTER TABLE Users ADD COLUMN profile_pic TEXT DEFAULT NULL;");
+    await conn.query(
+      "ALTER TABLE Users ADD COLUMN profile_pic TEXT DEFAULT NULL;",
+    );
     conn.release();
   } catch (err) {
     // Si la columna ya existe, MySQL arrojará un error que ignoramos de manera segura
@@ -70,7 +72,9 @@ const tables = async () => {
   // Agregar columna is_read si no existe
   try {
     const conn = await pool.getConnection();
-    await conn.query("ALTER TABLE Messages ADD COLUMN is_read TINYINT(1) DEFAULT 0;");
+    await conn.query(
+      "ALTER TABLE Messages ADD COLUMN is_read TINYINT(1) DEFAULT 0;",
+    );
     conn.release();
   } catch (err) {
     // Si la columna ya existe, MySQL arrojará un error que ignoramos
