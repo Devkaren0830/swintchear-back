@@ -49,7 +49,6 @@ export function registerSocketEvents(io) {
         images,
         videos,
       }) => {
-        
         if (!senderPhone || !receiverPhone) return;
         const validTypes = ["audio", "image", "video"];
         const msgType = validTypes.includes(type) ? type : "text";
@@ -107,6 +106,7 @@ export function registerSocketEvents(io) {
             audio: msgAudio ?? null,
             images: msgImages ?? null,
             videos: msgVideos ?? null,
+            isRead: false,
             time: new Date().toLocaleTimeString("es-CO", {
               hour: "2-digit",
               minute: "2-digit",
@@ -161,8 +161,15 @@ export function registerSocketEvents(io) {
             text: element.text,
             type: element.type ?? "text",
             audio: element.audio ?? null,
-            images: typeof element.images === "string" ? JSON.parse(element.images) : element.images,
-            videos: typeof element.videos === "string" ? JSON.parse(element.videos) : element.videos,
+            images:
+              typeof element.images === "string"
+                ? JSON.parse(element.images)
+                : element.images,
+            videos:
+              typeof element.videos === "string"
+                ? JSON.parse(element.videos)
+                : element.videos,
+            isRead: element.is_read === 1,
             time: new Date(element.created_at).toLocaleTimeString("es-CO", {
               hour: "2-digit",
               minute: "2-digit",
@@ -191,6 +198,56 @@ export function registerSocketEvents(io) {
       io.to(receiverPhone).emit("stop_typing", { senderPhone });
     });
 
+    // ── Marcar mensajes como leídos ──────────────────────────────────
+    socket.on("mark_as_read", async ({ messageIds, senderPhone }) => {
+      if (!messageIds || !Array.isArray(messageIds) || messageIds.length === 0)
+        return;
+
+      try {
+        // Actualizar todos los mensajes como leídos
+        const placeholders = messageIds.map(() => "?").join(",");
+        await pool.execute(
+          `UPDATE Messages SET is_read = 1 WHERE id IN (${placeholders})`,
+          messageIds,
+        );
+
+        // Emitir confirmación al remitente
+        io.to(senderPhone).emit("messages_read", { messageIds });
+        console.log(
+          `✅ Mensajes marcados como leídos: ${messageIds.join(", ")}`,
+        );
+      } catch (err) {
+        console.error("❌ Error al marcar mensajes como leídos:", err.message);
+      }
+    });
+
+    // ── Obtener último estado del usuario ────────────────────────────
+    socket.on("get_user_status", async ({ userPhone, callback }) => {
+      if (!userPhone || !callback) return;
+
+      try {
+        const [user] = await pool.execute(
+          "SELECT phone, last_seen FROM Users WHERE phone = ?",
+          [userPhone],
+        );
+
+        if (user && user.length > 0) {
+          const isOnline = activeUsers.has(userPhone);
+          const lastSeen = user[0].last_seen
+            ? new Date(user[0].last_seen).toISOString()
+            : null;
+
+          callback({
+            phone: userPhone,
+            status: isOnline ? "online" : "offline",
+            lastSeen,
+          });
+        }
+      } catch (err) {
+        console.error("❌ Error al obtener estado del usuario:", err.message);
+      }
+    });
+
     socket.on("disconnect", async () => {
       console.log(`🔌 Socket desconectado: ${socket.id}`);
       const phone = socket.phone;
@@ -213,6 +270,7 @@ export function registerSocketEvents(io) {
           broadcastStatus({
             phone,
             status: "offline",
+            lastSeen: now.toISOString(),
           });
           // Actualizar lista de conectados para todos
           io.emit("active_users", {

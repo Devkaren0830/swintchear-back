@@ -383,7 +383,10 @@ class WhatsAppService {
           u.last_seen,
           m.text AS last_message,
           m.type AS last_message_type,
-          m.created_at AS last_message_time
+          m.created_at AS last_message_time,
+          m.sender_phone AS last_message_sender,
+          m.is_read AS last_message_read,
+          m.id AS last_message_id
         FROM Users u
         LEFT JOIN Contacts c ON c.user_phone = ? AND c.contact_phone = u.phone
         LEFT JOIN (

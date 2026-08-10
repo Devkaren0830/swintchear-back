@@ -63,8 +63,18 @@ const tables = async () => {
     audio TEXT DEFAULT NULL,
     images JSON DEFAULT NULL,
     videos JSON DEFAULT NULL,
+    is_read TINYINT(1) DEFAULT 0,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP`,
   );
+
+  // Agregar columna is_read si no existe
+  try {
+    const conn = await pool.getConnection();
+    await conn.query("ALTER TABLE Messages ADD COLUMN is_read TINYINT(1) DEFAULT 0;");
+    conn.release();
+  } catch (err) {
+    // Si la columna ya existe, MySQL arrojará un error que ignoramos
+  }
 
   // Tabla de contactos guardados
   await db.peticion(
