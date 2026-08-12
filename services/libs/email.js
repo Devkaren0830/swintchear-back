@@ -68,7 +68,7 @@ async function createTransporter() {
       pass: process.env.SMTP_PASS,
     },
     tls: {
-      servername: host, // valida el cert contra el hostname real, no la IP
+      servername: host,
     },
     connectionTimeout: 15000,
   });
