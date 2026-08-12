@@ -9,12 +9,10 @@ dotenv.config();
 const dnsLookup = promisify(dns.lookup);
 
 /**
- * Intenta resolver IPv4 explícitamente.
- * Devuelve { address, resolved } donde resolved indica si se logró
- * una resolución real (true) o si se está usando fallback (false).
+ * Intenta resolver IPv4 explícitamente para evitar rutas IPv6
+ * que generan errores ENETUNREACH en servidores de producción.
  */
 async function resolveIPv4(hostname) {
-  // Si ya es una IP literal, no hace falta resolver
   if (net.isIP(hostname)) {
     const family = net.isIP(hostname);
     console.log(`🔎 "${hostname}" ya es una IP literal (IPv${family}).`);
@@ -38,8 +36,8 @@ let emailTransporter;
 let smtpConnectionInfo = { host: null, resolvedIp: null, usedIPv4: false };
 
 async function createTransporter() {
-  const host = process.env.SMTP_HOST || "smtp.gmail.com";
-  const { address, resolved, family } = await resolveIPv4(host);
+  const host = process.env.SMTP_HOST || "smtp-relay.brevo.com";
+  const { address, resolved } = await resolveIPv4(host);
 
   smtpConnectionInfo = {
     host,
@@ -47,30 +45,31 @@ async function createTransporter() {
     usedIPv4: resolved,
   };
 
-  // Log de estado final, inequívoco
   if (resolved) {
     console.log(
-      `📡 Transporter SMTP configurado en modo IPv4 → conectará a ${address} (host original: ${host})`,
+      `📡 Transporter SMTP (Brevo) configurado en modo IPv4 → conectará a ${address} (host original: ${host})`,
     );
   } else {
     console.warn(
-      `📡 Transporter SMTP configurado en modo FALLBACK (sin IP forzada) → host: ${host}. ` +
-        `Si el error ENETUNREACH con dirección "2a00:..." vuelve a aparecer, la causa es 100% falta de ruta IPv6 en el servidor.`,
+      `📡 Transporter SMTP configurado en modo FALLBACK (sin IP forzada) → host: ${host}.`,
     );
   }
 
+  // Brevo SMTP relay: puerto 587 con STARTTLS y servername del certificado
   return nodemailer.createTransport({
-  host: address,
-  port: 587,
-  secure: false,       // STARTTLS, no TLS implícito
-  requireTLS: true,
-  auth: {
-    user: process.env.SMTP_USER,
-    pass: process.env.SMTP_PASS,
-  },
-  tls: { servername: "smtp-relay.sendinblue.com" },
-  connectionTimeout: 15000,
-});
+    host: address,
+    port: Number(process.env.SMTP_PORT) || 587,
+    secure: false,
+    requireTLS: true,
+    auth: {
+      user: process.env.SMTP_USER,
+      pass: process.env.SMTP_PASS,
+    },
+    tls: {
+      servername: "smtp-relay.sendinblue.com",
+    },
+    connectionTimeout: 15000,
+  });
 }
 
 export async function verifyEmailConnection(maxAttempts = 5) {
@@ -79,7 +78,7 @@ export async function verifyEmailConnection(maxAttempts = 5) {
 
   if (!process.env.SMTP_HOST || !user || !pass) {
     console.log(
-      "⚠️  SMTP no configurado: se usará el modo [Email Simulado] (OTP en logs).",
+      "⚠️  SMTP/Brevo no configurado: se usará el modo [Email Simulado] (OTP en logs).",
     );
     return false;
   }
@@ -90,7 +89,7 @@ export async function verifyEmailConnection(maxAttempts = 5) {
     try {
       await emailTransporter.verify();
       console.log(
-        `✅ Conexión SMTP verificada correctamente → ${smtpConnectionInfo.host} ` +
+        `✅ Conexión SMTP (Brevo) verificada correctamente → ${smtpConnectionInfo.host} ` +
           `(IP usada: ${smtpConnectionInfo.resolvedIp}, IPv4 forzado: ${smtpConnectionInfo.usedIPv4 ? "SÍ" : "NO — fallback"})`,
       );
       return true;
@@ -100,8 +99,7 @@ export async function verifyEmailConnection(maxAttempts = 5) {
         err.message,
       );
 
-      // Si el error trae una IP en el mensaje, la mostramos para diagnóstico rápido
-      const ipMatch = err.message.match(/[\da-fA-F:]+:[\da-fA-F:]+/); // heurística simple para IPv6
+      const ipMatch = err.message.match(/[\da-fA-F:]+:[\da-fA-F:]+/);
       if (ipMatch) {
         console.error(
           `   ↳ Detectada IP en el error de conexión: ${ipMatch[0]} (parece IPv6)`,
@@ -121,7 +119,6 @@ export async function verifyEmailConnection(maxAttempts = 5) {
   return false;
 }
 
-// Getter útil si quieres consultar el estado desde otro módulo (ej. un endpoint /health)
 export function getSmtpConnectionInfo() {
   return { ...smtpConnectionInfo };
 }

@@ -20,6 +20,7 @@ async function sendOTPByEmail(email, code, fullPhone) {
   const host = process.env.SMTP_HOST;
   const user = process.env.SMTP_USER;
   const pass = process.env.SMTP_PASS;
+  const from = process.env.SMTP_FROM || `"Switchear" <${user}>`;
 
   if (!host || !user || !pass) {
     console.log(
@@ -32,7 +33,7 @@ async function sendOTPByEmail(email, code, fullPhone) {
 
   try {
     const res = await transporter.sendMail({
-      from: `"Switchear" <${user}>`,
+      from,
       to: email,
       subject: `🔐 Tu código de verificación Switchear: ${code}`,
       html: `
