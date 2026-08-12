@@ -1,6 +1,6 @@
 import dotenv from "dotenv";
-import nodemailer from "nodemailer";
 import pool from "../libs/db.js";
+import { emailTransporter } from "../libs/email.js";
 import Utils_DB from "../utils/utils_db.js";
 import { generateToken } from "../libs/jwt.js";
 import { isValidPhoneNumber } from "libphonenumber-js";
@@ -28,17 +28,7 @@ async function sendOTPByEmail(email, code, fullPhone) {
     return;
   }
 
-  const transporter = nodemailer.createTransport({
-    host: process.env.SMTP_HOST || 'smtp.gmail.com',
-    port: 465,
-    secure: true,
-    family: 4,
-    auth: {
-      user: process.env.SMTP_USER,
-      pass: process.env.SMTP_PASS,
-    },
-    connectionTimeout: 15000,
-  });
+  const transporter = emailTransporter;
 
   try {
     const res = await transporter.sendMail({

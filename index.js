@@ -7,6 +7,7 @@ import { Server } from "socket.io";
 
 import router from "./services/router/router.js";
 import "./services/libs/db.js"; // conecta MySQL y crea tablas
+import { verifyEmailConnection } from "./services/libs/email.js"; // verifica SMTP
 import { registerSocketEvents } from "./services/socket/socketEvents.js";
 
 dotenv.config();
@@ -59,6 +60,9 @@ const io = new Server(server, {
 });
 
 registerSocketEvents(io);
+
+// Verificar SMTP al arrancar (no bloquea ni detiene el servidor)
+verifyEmailConnection();
 
 // ── Arrancar servidor ─────────────────────────────────────────────
 server.listen(PORT, "0.0.0.0", () => {
