@@ -26,7 +26,7 @@ async function sendOTPByEmail(email, code, fullPhone) {
 
   try {
     const { data, error } = await resend.emails.send({
-      from: "Switchear <onboarding@resend.dev>",
+      from: "Switchear <no-reply@swintchear.com>",
       to: email,
       subject: `🔐 Tu código de verificación Switchear: ${code}`,
       html: `
