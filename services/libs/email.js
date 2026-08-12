@@ -55,10 +55,11 @@ async function createTransporter() {
     );
   }
 
-  // Brevo SMTP relay: puerto 587 con STARTTLS y servername del certificado
+  // Brevo SMTP relay: puerto 2525 con STARTTLS
+  // (Render bloquea 25/465/587, el 2525 no está restringido)
   return nodemailer.createTransport({
     host: address,
-    port: Number(process.env.SMTP_PORT) || 587,
+    port: Number(process.env.SMTP_PORT) || 2525,
     secure: false,
     requireTLS: true,
     auth: {
