@@ -4,6 +4,7 @@ import { Resend } from "resend";
 dotenv.config();
 
 const isResendConfigured = () => Boolean(process.env.RESEND_API_KEY);
+console.log(isResendConfigured() + " llave " + process.env.RESEND_API_KEY);
 
 export const resend = isResendConfigured()
   ? new Resend(process.env.RESEND_API_KEY)
