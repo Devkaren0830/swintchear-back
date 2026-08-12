@@ -68,7 +68,7 @@ async function createTransporter() {
     user: process.env.SMTP_USER,
     pass: process.env.SMTP_PASS,
   },
-  tls: { servername: host },
+  tls: { servername: "smtp-relay.sendinblue.com" },
   connectionTimeout: 15000,
 });
 }
