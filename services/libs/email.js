@@ -60,19 +60,17 @@ async function createTransporter() {
   }
 
   return nodemailer.createTransport({
-    host: address,
-    port: 587,
-    secure: false, // STARTTLS, no TLS implícito
-    requireTLS: true,
-    auth: {
-      user: process.env.SMTP_USER,
-      pass: process.env.SMTP_PASS,
-    },
-    tls: {
-      servername: host,
-    },
-    connectionTimeout: 15000,
-  });
+  host: address,
+  port: 587,
+  secure: false,       // STARTTLS, no TLS implícito
+  requireTLS: true,
+  auth: {
+    user: process.env.SMTP_USER,
+    pass: process.env.SMTP_PASS,
+  },
+  tls: { servername: host },
+  connectionTimeout: 15000,
+});
 }
 
 export async function verifyEmailConnection(maxAttempts = 5) {
