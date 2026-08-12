@@ -61,8 +61,9 @@ async function createTransporter() {
 
   return nodemailer.createTransport({
     host: address,
-    port: 465,
-    secure: true,
+    port: 587,
+    secure: false, // STARTTLS, no TLS implícito
+    requireTLS: true,
     auth: {
       user: process.env.SMTP_USER,
       pass: process.env.SMTP_PASS,
