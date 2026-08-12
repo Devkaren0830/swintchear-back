@@ -1,13 +1,25 @@
 import dotenv from "dotenv";
 import nodemailer from "nodemailer";
+import dns from "dns";
 
 dotenv.config();
+
+/**
+ * Fuerza resolución IPv4 (A) en lugar de IPv6 (AAAA).
+ * Algunas versiones de Node/nodemailer ignoran la opción `family: 4`
+ * y terminan conectando a la dirección IPv6, que en producción suele
+ * no tener ruta → ENETUNREACH 2a00::...
+ */
+const ipv4Lookup = (hostname, options, callback) => {
+  dns.lookup(hostname, { ...options, family: 4 }, callback);
+};
 
 export const emailTransporter = nodemailer.createTransport({
   host: process.env.SMTP_HOST || "smtp.gmail.com",
   port: 465,
   secure: true,
   family: 4,
+  lookup: ipv4Lookup,
   auth: {
     user: process.env.SMTP_USER,
     pass: process.env.SMTP_PASS,
