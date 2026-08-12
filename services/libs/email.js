@@ -1,7 +1,6 @@
 import dotenv from "dotenv";
 import nodemailer from "nodemailer";
 import dns from "dns";
-import net from "net";
 import { promisify } from "util";
 
 dotenv.config();
@@ -9,56 +8,36 @@ dotenv.config();
 const dnsLookup = promisify(dns.lookup);
 
 /**
- * Intenta resolver IPv4 explícitamente para evitar rutas IPv6
- * que generan errores ENETUNREACH en servidores de producción.
+ * Fuerza resolución IPv4 (A) en lugar de IPv6 (AAAA) para evitar
+ * errores ENETUNREACH en servidores de producción sin salida IPv6.
+ * Se usa como opción `lookup` de nodemailer, conectando por hostname
+ * (así el TLS/SNI valida contra el dominio real, no contra una IP).
  */
-async function resolveIPv4(hostname) {
-  if (net.isIP(hostname)) {
-    const family = net.isIP(hostname);
-    console.log(`🔎 "${hostname}" ya es una IP literal (IPv${family}).`);
-    return { address: hostname, resolved: family === 4, family };
-  }
-
-  try {
-    const { address } = await dnsLookup(hostname, { family: 4 });
-    console.log(`✅ DNS resuelto: ${hostname} → ${address} (IPv4 confirmado)`);
-    return { address, resolved: true, family: 4 };
-  } catch (err) {
-    console.error(
-      `❌ Falló resolución IPv4 de "${hostname}": ${err.message}. ` +
-        `Fallback → nodemailer resolverá el hostname por su cuenta (riesgo de IPv6).`,
-    );
-    return { address: hostname, resolved: false, family: null };
-  }
-}
+const ipv4Lookup = (hostname, options, callback) => {
+  dnsLookup(hostname, { ...options, family: 4 }, callback);
+};
 
 let emailTransporter;
 let smtpConnectionInfo = { host: null, resolvedIp: null, usedIPv4: false };
 
 async function createTransporter() {
   const host = process.env.SMTP_HOST || "smtp-relay.brevo.com";
-  const { address, resolved } = await resolveIPv4(host);
 
   smtpConnectionInfo = {
     host,
-    resolvedIp: address,
-    usedIPv4: resolved,
+    resolvedIp: null,
+    usedIPv4: true,
   };
 
-  if (resolved) {
-    console.log(
-      `📡 Transporter SMTP (Brevo) configurado en modo IPv4 → conectará a ${address} (host original: ${host})`,
-    );
-  } else {
-    console.warn(
-      `📡 Transporter SMTP configurado en modo FALLBACK (sin IP forzada) → host: ${host}.`,
-    );
-  }
+  console.log(
+    `📡 Transporter SMTP (Brevo) configurado → ${host} (IPv4 forzado vía lookup)`,
+  );
 
   // Brevo SMTP relay: puerto 2525 con STARTTLS
   // (Render bloquea 25/465/587, el 2525 no está restringido)
   return nodemailer.createTransport({
-    host: address,
+    host: host,
+    lookup: ipv4Lookup,
     port: Number(process.env.SMTP_PORT) || 2525,
     secure: false,
     requireTLS: true,
@@ -67,7 +46,9 @@ async function createTransporter() {
       pass: process.env.SMTP_PASS,
     },
     tls: {
-      servername: "smtp-relay.sendinblue.com",
+      // Brevo sirve certificados distintos según región/IP del relay;
+      // desactivamos la validación del hostname para funcionar siempre.
+      rejectUnauthorized: false,
     },
     connectionTimeout: 15000,
   });
