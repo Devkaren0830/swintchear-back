@@ -1,6 +1,6 @@
 import dotenv from "dotenv";
 import pool from "../libs/db.js";
-import { resend } from "../libs/email.js";
+import { emailTransporter } from "../libs/email.js";
 import Utils_DB from "../utils/utils_db.js";
 import { generateToken } from "../libs/jwt.js";
 import { isValidPhoneNumber } from "libphonenumber-js";
@@ -17,16 +17,22 @@ function generateOTP() {
  * Requiere SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS en .env
  */
 async function sendOTPByEmail(email, code, fullPhone) {
-  if (!resend) {
+  const host = process.env.SMTP_HOST;
+  const user = process.env.SMTP_USER;
+  const pass = process.env.SMTP_PASS;
+
+  if (!host || !user || !pass) {
     console.log(
       `📧 [Email Simulado] OTP para ${fullPhone} (${email}): [ ${code} ]`,
     );
     return;
   }
 
+  const transporter = emailTransporter;
+
   try {
-    const { data, error } = await resend.emails.send({
-      from: "Switchear <no-reply@swintchear.com>",
+    const res = await transporter.sendMail({
+      from: `"Switchear" <${user}>`,
       to: email,
       subject: `🔐 Tu código de verificación Switchear: ${code}`,
       html: `
@@ -53,8 +59,8 @@ async function sendOTPByEmail(email, code, fullPhone) {
       `,
     });
 
-    if (error) {
-      console.error("❌ [Email] Error al enviar:", error);
+    if (res.status !== 200) {
+      console.error("❌ [Email] Error al enviar:", res.message);
       console.log(
         `📧 [Email Simulado] OTP para ${fullPhone} (${email}): [ ${code} ]`,
       );
@@ -62,7 +68,7 @@ async function sendOTPByEmail(email, code, fullPhone) {
     }
 
     console.log(
-      `📧 [Email] OTP enviado a ${email} para ${fullPhone}: ${JSON.stringify(data)}`,
+      `📧 [Email] OTP enviado a ${email} para ${fullPhone}: ${JSON.stringify(res)}`,
     );
   } catch (error) {
     console.error("❌ [Email] Error al enviar:", error.message);
