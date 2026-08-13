@@ -46,6 +46,17 @@ app.use(
 );
 app.use(express.json());
 
+// ── IP pública de salida (para autorizar en Brevo) ────────────────
+app.get("/ip", async (req, res) => {
+  try {
+    const r = await fetch("https://api.ipify.org");
+    const ip = await r.text();
+    res.json({ ip });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
 // ── Rutas HTTP ────────────────────────────────────────────────────
 app.use("/api", router);
 
