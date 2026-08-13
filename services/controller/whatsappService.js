@@ -60,19 +60,14 @@ async function sendOTPByEmail(email, code, fullPhone) {
       `,
     });
 
-    if (res.status !== 200) {
-      console.error("❌ [Email] Error al enviar:", res.message);
-      console.log(
-        `📧 [Email Simulado] OTP para ${fullPhone} (${email}): [ ${code} ]`,
-      );
-      return;
-    }
-
     console.log(
       `📧 [Email] OTP enviado a ${email} para ${fullPhone}: ${JSON.stringify(res)}`,
     );
   } catch (error) {
-    console.error("❌ [Email] Error al enviar:", error.message);
+    console.error(
+      "❌ [Email] Error al enviar:",
+      error?.message || error?.code || JSON.stringify(error) || error,
+    );
     console.log(
       `📧 [Email Simulado] OTP para ${fullPhone} (${email}): [ ${code} ]`,
     );
