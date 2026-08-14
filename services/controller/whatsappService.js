@@ -26,7 +26,7 @@ async function sendOTPByEmail(email, code, fullPhone) {
     console.log(
       `📧 [Email Simulado] OTP para ${fullPhone} (${email}): [ ${code} ]`,
     );
-    return;
+    return true;
   }
 
   const transporter = emailTransporter;
@@ -63,6 +63,7 @@ async function sendOTPByEmail(email, code, fullPhone) {
     console.log(
       `📧 [Email] OTP enviado a ${email} para ${fullPhone}: ${JSON.stringify(res)}`,
     );
+    return true;
   } catch (error) {
     console.error(
       "❌ [Email] Error al enviar:",
@@ -71,7 +72,7 @@ async function sendOTPByEmail(email, code, fullPhone) {
     console.log(
       `📧 [Email Simulado] OTP para ${fullPhone} (${email}): [ ${code} ]`,
     );
-    return;
+    return false;
   }
 }
 
@@ -85,13 +86,13 @@ async function sendOTPByTelegram(code, fullPhone) {
 
   if (!botToken || !chatId) {
     console.log(`✈️ [Telegram Simulado] OTP para ${fullPhone}: [ ${code} ]`);
-    return;
+    return true;
   }
 
   const message = `🔐 *Switchear — Código de Verificación*\n\nTu código para el número \`${fullPhone}\` es:\n\n🔑 *${code}*\n\n⏳ _Expira en 5 minutos_`;
 
   try {
-    await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+    const response = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -100,10 +101,16 @@ async function sendOTPByTelegram(code, fullPhone) {
         parse_mode: "Markdown",
       }),
     });
+    if (!response.ok) {
+      console.error("❌ [Telegram] Error de la API:", await response.text());
+      return false;
+    }
     console.log(`✈️ [Telegram] OTP enviado a chat ${chatId} para ${fullPhone}`);
+    return true;
   } catch (err) {
     console.error("❌ [Telegram] Error al enviar:", err.message);
     console.log(`✈️ [Telegram Fallback] OTP para ${fullPhone}: [ ${code} ]`);
+    return false;
   }
 }
 
@@ -130,47 +137,42 @@ async function sendOTPByWhatsApp(code, fullPhone) {
         Body: `🔐 Tu código de verificación Switchear es: *${code}*\n\nExpira en 5 minutos. No lo compartas.`,
       });
 
-      try {
-        const response = await fetch(url, {
-          method: "POST",
-          headers: {
-            Authorization:
-              "Basic " +
-              Buffer.from(`${accountSid}:${authToken}`).toString("base64"),
-            "Content-Type": "application/x-www-form-urlencoded",
-          },
-          body,
-        });
+      const response = await fetch(url, {
+        method: "POST",
+        headers: {
+          Authorization:
+            "Basic " +
+            Buffer.from(`${accountSid}:${authToken}`).toString("base64"),
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body,
+      });
 
-        const data = await response.json();
+      const data = await response.json();
 
-        // Si Twilio devolvió un status de error (ej: 400, 401, 404)
-        if (!response.ok) {
-          console.error("❌ Error de Twilio:", data.message || data);
-          return;
-        }
-
-        console.log(
-          `📱 [WhatsApp/Twilio] OTP enviado con éxito. Message SID: ${data.sid}`,
-        );
-        return;
-      } catch (err) {
-        // Errores de red o de ejecución
-        console.error(
-          "❌ Error de red o al procesar la petición:",
-          err.message,
-        );
+      // Si Twilio devolvió un status de error (ej: 400, 401, 404)
+      if (!response.ok) {
+        console.error("❌ Error de Twilio:", data.message || data);
+        return false;
       }
 
-      console.log(`📱 [WhatsApp/Twilio] OTP enviado a ${fullPhone}`);
-      return;
+      console.log(
+        `📱 [WhatsApp/Twilio] OTP enviado con éxito. Message SID: ${data.sid}`,
+      );
+      return true;
     } catch (err) {
-      console.error("❌ [Twilio] Error al enviar:", err.message);
+      // Errores de red o de ejecución
+      console.error(
+        "❌ Error de red o al procesar la petición:",
+        err.message,
+      );
+      return false;
     }
   }
 
   // Fallback: imprimir en consola
   console.log(`\n📱 [WhatsApp] OTP para ${fullPhone}: [ ${code} ]\n`);
+  return true;
 }
 
 /**
@@ -238,17 +240,27 @@ class WhatsAppService {
       }
 
       // Enviar según el método seleccionado
+      let sent = false;
       switch (method) {
         case "telegram":
-          await sendOTPByTelegram(code, fullPhone);
+          sent = await sendOTPByTelegram(code, fullPhone);
           break;
         case "email":
-          await sendOTPByEmail(email, code, fullPhone);
+          sent = await sendOTPByEmail(email, code, fullPhone);
           break;
         case "whatsapp":
         default:
-          await sendOTPByWhatsApp(code, fullPhone);
+          sent = await sendOTPByWhatsApp(code, fullPhone);
           break;
+      }
+
+      // Si el envío realmente falló, devolver error para que el front no avance
+      if (!sent) {
+        return res.status(500).json({
+          success: false,
+          message:
+            "No se pudo enviar el código de verificación. Intenta de nuevo más tarde.",
+        });
       }
 
       // Siempre imprimir en consola como respaldo
