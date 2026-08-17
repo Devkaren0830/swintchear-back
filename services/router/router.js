@@ -59,6 +59,9 @@ router.post("/contacts/check", checkToken, (req, res) =>
   svc.checkContact(req, res),
 );
 router.post("/contacts", checkToken, (req, res) => svc.saveContact(req, res));
+router.delete("/contacts", checkToken, (req, res) =>
+  svc.deleteContact(req, res),
+);
 
 // Respuestas rápidas
 router.get("/quick-replies", checkToken, (req, res) =>

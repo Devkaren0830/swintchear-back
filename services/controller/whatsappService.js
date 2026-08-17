@@ -4,6 +4,10 @@ import { emailTransporter } from "../libs/email.js";
 import Utils_DB from "../utils/utils_db.js";
 import { generateToken } from "../libs/jwt.js";
 import { isValidPhoneNumber } from "libphonenumber-js";
+import {
+  sendWhatsAppMessage,
+  getConnectionStatus,
+} from "../libs/whatsapp.js";
 
 dotenv.config();
 
@@ -92,15 +96,18 @@ async function sendOTPByTelegram(code, fullPhone) {
   const message = `🔐 *Switchear — Código de Verificación*\n\nTu código para el número \`${fullPhone}\` es:\n\n🔑 *${code}*\n\n⏳ _Expira en 5 minutos_`;
 
   try {
-    const response = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        chat_id: chatId,
-        text: message,
-        parse_mode: "Markdown",
-      }),
-    });
+    const response = await fetch(
+      `https://api.telegram.org/bot${botToken}/sendMessage`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          chat_id: chatId,
+          text: message,
+          parse_mode: "Markdown",
+        }),
+      },
+    );
     if (!response.ok) {
       console.error("❌ [Telegram] Error de la API:", await response.text());
       return false;
@@ -115,64 +122,28 @@ async function sendOTPByTelegram(code, fullPhone) {
 }
 
 /**
- * Envía el OTP por WhatsApp (console / Twilio).
+ * Envía el OTP por WhatsApp usando Baileys.
  */
 async function sendOTPByWhatsApp(code, fullPhone) {
-  // Si Twilio está configurado, se envía por ahí
-  const accountSid = process.env.TWILIO_ACCOUNT_SID;
-  const authToken = process.env.TWILIO_AUTH_TOKEN;
-  const twilioNumber = process.env.TWILIO_WHATSAPP_NUMBER;
+  const status = getConnectionStatus();
 
-  if (
-    accountSid &&
-    authToken &&
-    twilioNumber &&
-    accountSid !== "your_twilio_account_sid_here"
-  ) {
-    try {
-      const url = `https://api.twilio.com/2010-04-01/Accounts/${accountSid}/Messages.json`;
-      const body = new URLSearchParams({
-        From: `whatsapp:${twilioNumber}`,
-        To: `whatsapp:${fullPhone}`,
-        Body: `🔐 Tu código de verificación Switchear es: *${code}*\n\nExpira en 5 minutos. No lo compartas.`,
-      });
-
-      const response = await fetch(url, {
-        method: "POST",
-        headers: {
-          Authorization:
-            "Basic " +
-            Buffer.from(`${accountSid}:${authToken}`).toString("base64"),
-          "Content-Type": "application/x-www-form-urlencoded",
-        },
-        body,
-      });
-
-      const data = await response.json();
-
-      // Si Twilio devolvió un status de error (ej: 400, 401, 404)
-      if (!response.ok) {
-        console.error("❌ Error de Twilio:", data.message || data);
-        return false;
-      }
-
-      console.log(
-        `📱 [WhatsApp/Twilio] OTP enviado con éxito. Message SID: ${data.sid}`,
-      );
-      return true;
-    } catch (err) {
-      // Errores de red o de ejecución
-      console.error(
-        "❌ Error de red o al procesar la petición:",
-        err.message,
-      );
-      return false;
-    }
+  if (status !== "connected") {
+    console.log(
+      `📱 [WhatsApp] No conectado (status: ${status}). OTP para ${fullPhone}: [ ${code} ]`
+    );
+    return false;
   }
 
-  // Fallback: imprimir en consola
-  console.log(`\n📱 [WhatsApp] OTP para ${fullPhone}: [ ${code} ]\n`);
-  return true;
+  try {
+    const message = `🔐 *Switchear — Código de Verificación*\n\nTu código para el número *${fullPhone}* es:\n\n🔑 *${code}*\n\n⏳ Expira en 5 minutos. No lo compartas.`;
+
+    await sendWhatsAppMessage(fullPhone, message);
+    console.log(`📱 [WhatsApp/Baileys] OTP enviado con éxito a ${fullPhone}`);
+    return true;
+  } catch (err) {
+    console.error("❌ [WhatsApp/Baileys] Error al enviar:", err.message);
+    return false;
+  }
 }
 
 /**
@@ -564,6 +535,52 @@ class WhatsAppService {
       return res.status(500).json({
         success: false,
         message: "Error al guardar el contacto.",
+      });
+    }
+  }
+
+  /**
+   * DELETE /api/contacts/:phone
+   * Elimina un contacto de la lista del usuario actual.
+   */
+  async deleteContact(req, res) {
+    try {
+      const currentUserPhone = req.user.phone;
+      const { phone } = req.body;
+
+      if (!phone) {
+        return res.status(400).json({
+          success: false,
+          message: "El número de teléfono es requerido.",
+        });
+      }
+
+      // No permitir eliminar a sí mismo
+      if (phone === currentUserPhone) {
+        return res.status(400).json({
+          success: false,
+          message: "No puedes eliminarte a ti mismo de tus contactos.",
+        });
+      }
+
+      const [result] = await pool.execute(
+        `DELETE FROM Contacts WHERE user_phone = ? AND contact_phone = ?`,
+        [currentUserPhone, phone],
+      );
+
+      // Eliminamos la validación de affectedRows === 0 para que no devuelva 404.
+      // Si el contacto solo existía en el historial de mensajes, la consulta no afectará filas en Contacts,
+      // pero aún así queremos devolver un éxito para que el frontend lo remueva de la UI temporalmente.
+
+      return res.status(200).json({
+        success: true,
+        message: "Contacto eliminado correctamente.",
+      });
+    } catch (error) {
+      console.error("deleteContact error:", error);
+      return res.status(500).json({
+        success: false,
+        message: "Error al eliminar el contacto.",
       });
     }
   }
