@@ -21,11 +21,8 @@ const PORT = process.env.PORT || 4000;
 const ORIGINS = [
   "http://localhost:5173",
   "http://127.0.0.1:5173",
-  "http://192.168.1.80:5173",
   "capacitor://localhost",
   "http://localhost",
-  "http://192.168.1.80:4000", // Tu IP local actual
-  "http://192.168.1.80",
   "https://swintchear-front.vercel.app",
 ];
 
@@ -86,8 +83,7 @@ server.listen(PORT, "0.0.0.0", () => {
 ┌────────────────────────────────────────────────────────┐
 │ 🚀 Switchear Server is running                         │
 │ ➜ Local:   http://localhost:${PORT}/                   │
-│ ➜ Network: http://192.168.1.80:${PORT}/                │
-│ ➜ Socket:  ws://192.168.1.80:${PORT}                   │
+│ ➜ Socket:  ws://localhost:${PORT}                      │
 └────────────────────────────────────────────────────────┘
   `);
 });
