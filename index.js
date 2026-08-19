@@ -9,7 +9,7 @@ import router from "./services/router/router.js";
 import "./services/libs/db.js"; // conecta MySQL y crea tablas
 import { verifyEmailConnection } from "./services/libs/email.js"; // verifica SMTP
 import { registerSocketEvents } from "./services/socket/socketEvents.js";
-import { initWhatsApp, getQR, getConnectionStatus, logoutWhatsApp } from "./services/libs/whatsapp.js";
+import { initWhatsApp } from "./services/libs/whatsapp.js";
 
 dotenv.config();
 
@@ -21,6 +21,7 @@ const PORT = process.env.PORT || 4000;
 const ORIGINS = [
   "http://localhost:5173",
   "http://127.0.0.1:5173",
+  "http://192.168.1.80:5173",
   "capacitor://localhost",
   "http://localhost",
   "http://192.168.1.80:4000", // Tu IP local actual
@@ -78,48 +79,6 @@ verifyEmailConnection();
 
 // Inicializar conexión WhatsApp
 initWhatsApp().catch((err) => console.error("❌ Error iniciando WhatsApp:", err));
-
-// Endpoint para obtener el QR code si está disponible
-app.get("/api/whatsapp-qr", async (req, res) => {
-  const qr = getQR();
-  const status = getConnectionStatus();
-
-  if (!qr) {
-    return res.status(200).json({
-      connected: status === "connected",
-      status,
-      qr: null,
-    });
-  }
-
-  try {
-    const { toDataURL } = await import("qrcode");
-    const qrSvg = await toDataURL(qr, { width: 300 });
-
-    res.status(200).json({
-      connected: false,
-      status,
-      qr: qrSvg,
-    });
-  } catch (err) {
-    res.status(500).json({
-      connected: false,
-      status,
-      error: "Error generando QR",
-    });
-  }
-});
-
-// Endpoint para cerrar sesión de WhatsApp
-app.post("/api/whatsapp-logout", async (req, res) => {
-  try {
-    await logoutWhatsApp();
-    res.status(200).json({ success: true, message: "Sesión de WhatsApp cerrada correctamente." });
-  } catch (error) {
-    console.error("Error en whatsapp-logout:", error);
-    res.status(500).json({ success: false, error: "Error al cerrar sesión de WhatsApp." });
-  }
-});
 
 // ── Arrancar servidor ─────────────────────────────────────────────
 server.listen(PORT, "0.0.0.0", () => {

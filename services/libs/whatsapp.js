@@ -1,72 +1,86 @@
 import makeWASocket, {
-  useMultiFileAuthState,
   DisconnectReason,
   fetchLatestBaileysVersion,
 } from "@whiskeysockets/baileys";
 import { Boom } from "@hapi/boom";
 import pino from "pino";
-import path from "path";
-import { fileURLToPath } from "url";
-import fs from "fs";
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const SESSION_DIR = path.join(__dirname, "../../whatsapp-session");
+import { useMySQLAuthState } from "./whatsappAuthState.js";
 
 let sock = null;
 let qrCode = null;
 let connectionStatus = "disconnected";
+let connecting = false;
+let reconnectTimer = null;
 
 function getLogger() {
   return pino({ level: "silent" });
 }
 
 async function initWhatsApp() {
-  const { state, saveCreds } = await useMultiFileAuthState(SESSION_DIR);
-  const { version } = await fetchLatestBaileysVersion();
+  if (connecting) {
+    console.log("⚠️ Ya hay una conexión de WhatsApp en curso, ignorando...");
+    return;
+  }
 
-  sock = makeWASocket({
-    version,
-    auth: state,
-    printQRInTerminal: true,
-    logger: getLogger(),
-    browser: ["Switchear", "Chrome", "4.0.0"],
-  });
+  connecting = true;
 
-  sock.ev.on("creds.update", saveCreds);
+  try {
+    const { state, saveCreds } = await useMySQLAuthState();
+    const { version } = await fetchLatestBaileysVersion();
 
-  sock.ev.on("connection.update", (update) => {
-    const { connection, lastDisconnect, qr } = update;
+    sock = makeWASocket({
+      version,
+      auth: state,
+      printQRInTerminal: true,
+      logger: getLogger(),
+      browser: ["Switchear", "Chrome", "4.0.0"],
+      markOnlineOnConnect: false,
+    });
 
-    if (qr) {
-      qrCode = qr;
-      connectionStatus = "waiting_qr";
-      console.log("\n📱 Escanea el QR code con tu WhatsApp:\n");
-    }
+    sock.ev.on("creds.update", saveCreds);
 
-    if (connection === "close") {
-      const statusCode = new Boom(lastDisconnect?.error)?.output?.statusCode;
-      const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
+    sock.ev.on("connection.update", (update) => {
+      const { connection, lastDisconnect, qr } = update;
 
-      console.log(
-        `❌ Conexión cerrada. Razón: ${DisconnectReason[statusCode] || statusCode}. Reconectando: ${shouldReconnect}`
-      );
-
-      connectionStatus = "disconnected";
-      qrCode = null;
-
-      if (shouldReconnect) {
-        setTimeout(() => initWhatsApp(), 3000);
+      if (qr) {
+        qrCode = qr;
+        connectionStatus = "waiting_qr";
+        console.log("\n📱 Escanea el QR code con tu WhatsApp:\n");
       }
-    }
 
-    if (connection === "open") {
-      connectionStatus = "connected";
-      qrCode = null;
-      console.log("✅ WhatsApp conectado correctamente");
-    }
-  });
+      if (connection === "close") {
+        const statusCode = new Boom(lastDisconnect?.error)?.output?.statusCode;
+        const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
 
-  return sock;
+        console.log(
+          `❌ Conexión cerrada. Razón: ${DisconnectReason[statusCode] || statusCode}. Reconectando: ${shouldReconnect}`
+        );
+
+        connectionStatus = "disconnected";
+        qrCode = null;
+        sock = null;
+        connecting = false;
+
+        if (shouldReconnect) {
+          clearTimeout(reconnectTimer);
+          reconnectTimer = setTimeout(() => initWhatsApp(), 3000);
+        }
+      }
+
+      if (connection === "open") {
+        connectionStatus = "connected";
+        qrCode = null;
+        connecting = false;
+        console.log("✅ WhatsApp conectado correctamente");
+      }
+    });
+
+    return sock;
+  } catch (err) {
+    console.error("❌ Error iniciando WhatsApp:", err);
+    connecting = false;
+    throw err;
+  }
 }
 
 function getSock() {
@@ -81,6 +95,18 @@ function getConnectionStatus() {
   return connectionStatus;
 }
 
+const MESSAGE_STATUS = {
+  1: "pendiente (PENDING)",
+  2: "recibido por tu teléfono (SERVER_ACK) ✅",
+  3: "entregado al destinatario (DELIVERY_ACK) ✅",
+  4: "leído (READ)",
+};
+
+/**
+ * Envía un mensaje de texto y rastrea su estado de entrega.
+ * Devuelve { success, statusCode } donde statusCode 2+ significa que
+ * el mensaje llegó al teléfono vinculado.
+ */
 async function sendWhatsAppMessage(phone, message) {
   if (!sock || connectionStatus !== "connected") {
     throw new Error("WhatsApp no está conectado");
@@ -90,11 +116,31 @@ async function sendWhatsAppMessage(phone, message) {
   const jid = phone.replace(/[^0-9]/g, "") + "@s.whatsapp.net";
 
   const result = await sock.sendMessage(jid, { text: message });
+  const keyId = result?.key?.id;
+
+  if (keyId) {
+    const handler = (updates) => {
+      for (const update of updates) {
+        if (update.key?.id === keyId) {
+          const label =
+            MESSAGE_STATUS[update.status] || `estado ${update.status}`;
+          console.log(`📱 [WhatsApp] OTP a ${phone}: ${label}`);
+          if (update.status >= 3) {
+            sock?.ev?.off("messages.update", handler);
+          }
+        }
+      }
+    };
+    sock.ev.on("messages.update", handler);
+    setTimeout(() => sock?.ev?.off("messages.update", handler), 60000);
+  }
+
   return result;
 }
 
 async function logoutWhatsApp() {
   console.log("Cerrando sesión de WhatsApp...");
+  clearTimeout(reconnectTimer);
   if (sock) {
     try {
       await sock.logout();
@@ -105,10 +151,14 @@ async function logoutWhatsApp() {
   }
   connectionStatus = "disconnected";
   qrCode = null;
+  connecting = false;
 
-  if (fs.existsSync(SESSION_DIR)) {
-    fs.rmSync(SESSION_DIR, { recursive: true, force: true });
-    console.log("Carpeta de sesión eliminada.");
+  try {
+    const { clearAuth } = await useMySQLAuthState();
+    await clearAuth();
+    console.log("Sesión de WhatsApp eliminada de la base de datos.");
+  } catch (err) {
+    console.error("Error al limpiar auth de WhatsApp:", err);
   }
 
   // Reiniciar para pedir nuevo QR

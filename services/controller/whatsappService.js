@@ -4,10 +4,7 @@ import { emailTransporter } from "../libs/email.js";
 import Utils_DB from "../utils/utils_db.js";
 import { generateToken } from "../libs/jwt.js";
 import { isValidPhoneNumber } from "libphonenumber-js";
-import {
-  sendWhatsAppMessage,
-  getConnectionStatus,
-} from "../libs/whatsapp.js";
+import { sendWhatsAppMessage, getConnectionStatus } from "../libs/whatsapp.js";
 
 dotenv.config();
 
@@ -15,6 +12,52 @@ dotenv.config();
 function generateOTP() {
   return String(Math.floor(100000 + Math.random() * 900000));
 }
+
+// ── Rate limit de envío de OTP (3 por número cada 10 minutos) ──
+const OTP_SEND_WINDOW_MS = 10 * 60 * 1000;
+const OTP_SEND_MAX = 3;
+const otpSendLimits = new Map();
+
+function checkSendLimit(phone) {
+  const now = Date.now();
+  const entry = otpSendLimits.get(phone);
+
+  if (!entry || now - entry.firstTs > OTP_SEND_WINDOW_MS) {
+    otpSendLimits.set(phone, { firstTs: now, count: 1 });
+    return { allowed: true, retryAfterMs: 0 };
+  }
+
+  if (entry.count >= OTP_SEND_MAX) {
+    return {
+      allowed: false,
+      retryAfterMs: OTP_SEND_WINDOW_MS - (now - entry.firstTs),
+    };
+  }
+
+  entry.count += 1;
+  return { allowed: true, retryAfterMs: 0 };
+}
+
+// Cuánto falta para poder volver a enviar (sin consumir intentos)
+function getSendLimitRemaining(phone) {
+  const now = Date.now();
+  const entry = otpSendLimits.get(phone);
+  if (!entry || now - entry.firstTs > OTP_SEND_WINDOW_MS) return 0;
+  if (entry.count >= OTP_SEND_MAX) {
+    return OTP_SEND_WINDOW_MS - (now - entry.firstTs);
+  }
+  return 0;
+}
+
+function formatWaitTime(ms) {
+  if (ms <= 0) return "ahora mismo";
+  const minutes = Math.ceil(ms / 60000);
+  if (minutes < 1) return "menos de un minuto";
+  return `${minutes} minuto${minutes > 1 ? "s" : ""}`;
+}
+
+// ── Límite de intentos de verificación (5 por código) ──────────
+const OTP_MAX_ATTEMPTS = 5;
 
 /**
  * Envía el OTP por correo electrónico usando Nodemailer.
@@ -129,7 +172,7 @@ async function sendOTPByWhatsApp(code, fullPhone) {
 
   if (status !== "connected") {
     console.log(
-      `📱 [WhatsApp] No conectado (status: ${status}). OTP para ${fullPhone}: [ ${code} ]`
+      `📱 [WhatsApp] No conectado (status: ${status}). OTP para ${fullPhone}: [ ${code} ]`,
     );
     return false;
   }
@@ -189,10 +232,21 @@ class WhatsAppService {
         });
       }
 
+      // Rate limit: máximo 3 solicitudes por número cada 10 minutos
+      const limit = checkSendLimit(fullPhone);
+      if (!limit.allowed) {
+        return res.status(429).json({
+          success: false,
+          message: `Has solicitado demasiados códigos. Vuelve a intentar en ${formatWaitTime(limit.retryAfterMs)}.`,
+          retryAfterMs: limit.retryAfterMs,
+        });
+      }
+
       const code = generateOTP();
       const otpData = JSON.stringify({
         code,
         exp: Date.now() + 1000 * 60 * 5, // expira en 5 minutos
+        attempts: 0,
       });
 
       // Buscar si el usuario ya existe
@@ -286,6 +340,19 @@ class WhatsAppService {
       const user = users[0];
       const otpData = JSON.parse(user.otp_code);
 
+      // Bloqueado por demasiados intentos fallidos
+      if (otpData.blocked) {
+        const waitMs = getSendLimitRemaining(fullPhone);
+        return res.status(429).json({
+          success: false,
+          message:
+            waitMs > 0
+              ? `Demasiados intentos fallidos. Podrás solicitar un nuevo código en ${formatWaitTime(waitMs)}.`
+              : "Demasiados intentos fallidos. Solicita un nuevo código.",
+          retryAfterMs: waitMs,
+        });
+      }
+
       // Verificar expiración
       if (Date.now() > otpData.exp) {
         return res.status(400).json({
@@ -296,9 +363,28 @@ class WhatsAppService {
 
       // Verificar código
       if (String(otpData.code) !== String(code)) {
+        const attempts = (otpData.attempts || 0) + 1;
+        const blocked = attempts >= OTP_MAX_ATTEMPTS;
+        await this._db.update(
+          "Users",
+          { otp_code: JSON.stringify({ ...otpData, attempts, blocked }) },
+          { phone: fullPhone },
+        );
+        if (blocked) {
+          const waitMs = getSendLimitRemaining(fullPhone);
+          return res.status(429).json({
+            success: false,
+            message:
+              waitMs > 0
+                ? `Demasiados intentos fallidos. Podrás solicitar un nuevo código en ${formatWaitTime(waitMs)}.`
+                : "Demasiados intentos fallidos. Solicita un nuevo código.",
+            retryAfterMs: waitMs,
+          });
+        }
         return res.status(400).json({
           success: false,
           message: "Código incorrecto",
+          attemptsLeft: OTP_MAX_ATTEMPTS - attempts,
         });
       }
 

@@ -1,0 +1,9 @@
+{
+  "watch": ["index.js", "services"],
+  "ext": "js,json",
+  "ignore": [
+    "whatsapp-session/**",
+    "node_modules/**",
+    "package-lock.json"
+  ]
+}

@@ -41,6 +41,64 @@ export const decodeToken = (token) => {
 };
 
 /**
+ * Genera un JWT para administradores con rol "admin".
+ * @param {{ id, username }} adminData
+ * @returns {string} "Bearer <token>"
+ */
+export const generateAdminToken = (adminData) => {
+  try {
+    const payload = {
+      id: adminData.id,
+      username: adminData.username,
+      role: "admin",
+    };
+
+    const token = jwt.sign(payload, process.env.secret_key, {
+      expiresIn: "1d",
+    });
+
+    return "Bearer " + token;
+  } catch (error) {
+    console.error("generateAdminToken error:", error);
+    return false;
+  }
+};
+
+/**
+ * Middleware de Express para rutas solo de administradores.
+ * Verifica que el token sea válido y tenga role "admin".
+ */
+export const checkAdminToken = (req, res, next) => {
+  try {
+    const authHeader = req.headers.authorization;
+
+    if (!authHeader) {
+      return res.status(401).json({
+        success: false,
+        message: "Token de administrador no proporcionado",
+      });
+    }
+
+    const payload = decodeToken(authHeader);
+
+    if (!payload || payload.role !== "admin") {
+      return res.status(401).json({
+        success: false,
+        message: "Acceso restringido a administradores",
+      });
+    }
+
+    req.admin = payload;
+    next();
+  } catch (error) {
+    return res.status(401).json({
+      success: false,
+      message: "Error al verificar el token",
+    });
+  }
+};
+
+/**
  * Middleware de Express para rutas protegidas.
  * Adjunta el payload al req.user y llama a next().
  */

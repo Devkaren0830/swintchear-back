@@ -122,6 +122,40 @@ const tables = async () => {
     FOREIGN KEY (user_phone) REFERENCES Users(phone) ON DELETE CASCADE`,
   );
 
+  // Tabla de administradores
+  await db.peticion(
+    "CREATE_TABLE",
+    "Admins",
+    `id INT AUTO_INCREMENT PRIMARY KEY,
+    username VARCHAR(50) NOT NULL UNIQUE,
+    password VARCHAR(255) NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP`
+  );
+
+  try {
+    const conn = await pool.getConnection();
+    const [rows] = await conn.query("SELECT COUNT(*) as count FROM Admins");
+    if (rows[0].count === 0) {
+      await conn.query("INSERT INTO Admins (username, password) VALUES (?, ?)", ["admin", "123456"]);
+      console.log("✅ Creado usuario administrador por defecto (admin / 123456)");
+    }
+    conn.release();
+  } catch (err) {
+    console.error("Error al crear admin por defecto:", err.message);
+  }
+
+  // Tabla de autenticación de WhatsApp (Baileys auth state)
+  await db.peticion(
+    "CREATE_TABLE",
+    "WhatsAppAuth",
+    `id INT AUTO_INCREMENT PRIMARY KEY,
+    data_key VARCHAR(255) NOT NULL UNIQUE,
+    data_type VARCHAR(50) NOT NULL,
+    data_value LONGTEXT NOT NULL,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    INDEX idx_data_type (data_type)`
+  );
+
   console.log("✅ Tablas verificadas/creadas correctamente");
 };
 // Verificar la conexión al iniciar
