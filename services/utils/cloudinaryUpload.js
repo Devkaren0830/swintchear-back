@@ -39,4 +39,18 @@ const uploadAudio = async (audioBase64) => {
   }
 };
 
-export { uploadImage, uploadImages, uploadAudio };
+const uploadFile = async (fileBase64, fileName) => {
+  try {
+    const result = await cloudinary.uploader.upload(fileBase64, {
+      folder: "switchear/chat/files",
+      resource_type: "auto",
+      public_id: `${Date.now()}_${fileName}`,
+    });
+    return result.secure_url;
+  } catch (error) {
+    console.error("Error uploading file to Cloudinary:", error.message);
+    throw error;
+  }
+};
+
+export { uploadImage, uploadImages, uploadAudio, uploadFile };

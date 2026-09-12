@@ -15,7 +15,7 @@ export const generateToken = (userData) => {
       name: userData.name ?? null,
     };
 
-    const token = jwt.sign(payload, process.env.secret_key, {
+    const token = jwt.sign(payload, process.env.JWT_SECRET, {
       expiresIn: "15d",
     });
 
@@ -34,7 +34,7 @@ export const generateToken = (userData) => {
 export const decodeToken = (token) => {
   try {
     const clean = token.startsWith("Bearer ") ? token.slice(7) : token;
-    return jwt.verify(clean, process.env.secret_key);
+    return jwt.verify(clean, process.env.JWT_SECRET);
   } catch (error) {
     return false;
   }
@@ -53,7 +53,7 @@ export const generateAdminToken = (adminData) => {
       role: "admin",
     };
 
-    const token = jwt.sign(payload, process.env.secret_key, {
+    const token = jwt.sign(payload, process.env.JWT_SECRET, {
       expiresIn: "1d",
     });
 

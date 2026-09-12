@@ -1,0 +1,143 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+const executeMock = vi.fn();
+const queryMock = vi.fn();
+const decodeTokenMock = vi.fn();
+
+vi.mock("../services/libs/db.js", () => ({
+  default: {
+    execute: executeMock,
+    query: queryMock,
+  },
+}));
+
+vi.mock("../services/libs/jwt.js", () => ({
+  decodeToken: decodeTokenMock,
+}));
+
+vi.mock("../services/utils/cloudinaryUpload.js", () => ({
+  uploadImages: vi.fn(),
+  uploadAudio: vi.fn(),
+}));
+
+const { registerSocketEvents } = await import("../services/socket/socketEvents.js");
+
+function createSocket() {
+  const handlers = new Map();
+  return {
+    id: "socket-1",
+    handshake: { auth: { token: "valid-token" } },
+    user: null,
+    phone: null,
+    emit: vi.fn(),
+    join: vi.fn(),
+    on: vi.fn((event, handler) => handlers.set(event, handler)),
+    trigger(event, payload) {
+      return handlers.get(event)?.(payload);
+    },
+  };
+}
+
+function createIo(socket) {
+  const handlers = new Map();
+  const room = { emit: vi.fn() };
+  return {
+    use: vi.fn((middleware) => {
+      socket.authMiddleware = middleware;
+    }),
+    on: vi.fn((event, handler) => handlers.set(event, handler)),
+    emit: vi.fn(),
+    to: vi.fn(() => room),
+    connect() {
+      return handlers.get("connection")?.(socket);
+    },
+    room,
+  };
+}
+
+async function connectedSocket(phone = "+573001234567") {
+  decodeTokenMock.mockReturnValue({ id: 1, phone });
+  const socket = createSocket();
+  const io = createIo(socket);
+  registerSocketEvents(io);
+  await new Promise((resolve, reject) => {
+    socket.authMiddleware(socket, (error) => (error ? reject(error) : resolve()));
+  });
+  io.connect();
+  await socket.trigger("join", phone);
+  return { io, socket };
+}
+
+describe("Autorización de eventos Socket.io", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    executeMock.mockResolvedValue([{ insertId: 42 }]);
+    queryMock.mockResolvedValue([[]]);
+  });
+
+  it("rechaza un senderPhone falsificado al enviar mensajes", async () => {
+    const { socket } = await connectedSocket();
+    executeMock.mockClear();
+
+    await socket.trigger("send_message", {
+      senderPhone: "+525512345678",
+      receiverPhone: "+573109876543",
+      text: "Mensaje legítimo",
+    });
+
+    expect(socket.emit).toHaveBeenCalledWith("message_error", {
+      error: "Identidad no válida",
+    });
+    expect(executeMock).not.toHaveBeenCalled();
+  });
+
+  it("rechaza cargar historial usando otro usuario como sender", async () => {
+    const { socket } = await connectedSocket();
+    executeMock.mockClear();
+
+    await socket.trigger("load_history", {
+      senderPhone: "+525512345678",
+      receiverPhone: "+573109876543",
+    });
+
+    expect(socket.emit).toHaveBeenCalledWith("history_error", {
+      error: "No autorizado para cargar este historial",
+    });
+    expect(executeMock).not.toHaveBeenCalled();
+  });
+
+  it("marca como leídos solo mensajes del contacto dirigidos al usuario autenticado", async () => {
+    const { io, socket } = await connectedSocket();
+    executeMock.mockClear();
+
+    await socket.trigger("mark_as_read", {
+      messageIds: [7, 8],
+      senderPhone: "+573109876543",
+    });
+
+    expect(executeMock).toHaveBeenCalledWith(
+      expect.stringContaining("receiver_phone = ?"),
+      [7, 8, "+573109876543", "+573001234567"],
+    );
+    expect(io.room.emit).toHaveBeenCalledWith("messages_read", {
+      messageIds: [7, 8],
+    });
+  });
+
+  it("rechaza editar mensajes cuando el senderPhone del cliente no coincide", async () => {
+    const { socket } = await connectedSocket();
+    executeMock.mockClear();
+
+    await socket.trigger("edit_message", {
+      messageId: 9,
+      text: "Texto alterado",
+      senderPhone: "+525512345678",
+      type: "direct",
+    });
+
+    expect(socket.emit).toHaveBeenCalledWith("message_error", {
+      error: "Identidad no válida",
+    });
+    expect(executeMock).not.toHaveBeenCalled();
+  });
+});

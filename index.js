@@ -4,12 +4,14 @@ import dotenv from "dotenv";
 import "dotenv/config";
 import { createServer } from "http";
 import { Server } from "socket.io";
+import rateLimit from "express-rate-limit";
 
 import router from "./services/router/router.js";
-import "./services/libs/db.js"; // conecta MySQL y crea tablas
+import { dbReady } from "./services/libs/db.js";
 import { verifyEmailConnection } from "./services/libs/email.js"; // verifica SMTP
 import { registerSocketEvents } from "./services/socket/socketEvents.js";
-import { initWhatsApp } from "./services/libs/whatsapp.js";
+import { initWhatsApp, setSocketIO } from "./services/libs/whatsapp.js";
+import { setUserWhatsAppSocketIO } from "./services/libs/userWhatsAppManager.js";
 
 dotenv.config();
 
@@ -45,6 +47,21 @@ app.use(
 );
 app.use(express.json());
 
+// ── Rate Limiting ──────────────────────────────────────────────────
+// Rate limiter general: 300 requests por 15 minutos por IP
+const generalLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 300,
+  message: {
+    success: false,
+    message: "Demasiadas solicitudes. Intenta de nuevo más tarde.",
+  },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
+app.use("/api", generalLimiter);
+
 // ── IP pública de salida (para autorizar en Brevo) ────────────────
 app.get("/ip", async (req, res) => {
   try {
@@ -67,17 +84,25 @@ const io = new Server(server, {
     methods: ["GET", "POST", "DELETE"],
   },
   maxHttpBufferSize: 1e8, // 100 MB limit for large base64 media uploads
+  pingTimeout: 60000,     // 60s antes de marcar offline (tolerante a móvil)
+  pingInterval: 25000,    // Cada 25s ping/pong
 });
 
+// Registrar instancia de Socket.io en el módulo de WhatsApp para emitir estados
+setSocketIO(io);
+setUserWhatsAppSocketIO(io);
+
 registerSocketEvents(io);
+
+// ── Arrancar servidor después de preparar la base de datos ──────────
+await dbReady;
 
 // Verificar SMTP al arrancar (no bloquea ni detiene el servidor)
 verifyEmailConnection();
 
-// Inicializar conexión WhatsApp
+// Inicializar conexión WhatsApp después de preparar la base de datos
 initWhatsApp().catch((err) => console.error("❌ Error iniciando WhatsApp:", err));
 
-// ── Arrancar servidor ─────────────────────────────────────────────
 server.listen(PORT, "0.0.0.0", () => {
   console.log(`
 ┌────────────────────────────────────────────────────────┐

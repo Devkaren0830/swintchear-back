@@ -1,16 +1,19 @@
+import crypto from "crypto";
 import dotenv from "dotenv";
 import pool from "../libs/db.js";
 import { emailTransporter } from "../libs/email.js";
 import Utils_DB from "../utils/utils_db.js";
 import { generateToken } from "../libs/jwt.js";
 import { isValidPhoneNumber } from "libphonenumber-js";
-import { sendWhatsAppMessage, getConnectionStatus } from "../libs/whatsapp.js";
+import { sendWhatsAppMessage, getConnectionStatus, markNumberAsVerified } from "../libs/whatsapp.js";
 
 dotenv.config();
 
-/** Genera un OTP de 6 dígitos */
+/** Genera un OTP de 6 dígitos de forma criptográficamente segura */
 function generateOTP() {
-  return String(Math.floor(100000 + Math.random() * 900000));
+  const buffer = crypto.randomBytes(3);
+  const num = parseInt(buffer.toString("hex"), 16) % 1000000;
+  return String(num).padStart(6, "0");
 }
 
 // ── Rate limit de envío de OTP (3 por número cada 10 minutos) ──
@@ -79,10 +82,19 @@ async function sendOTPByEmail(email, code, fullPhone) {
   const transporter = emailTransporter;
 
   try {
+    // Asuntos variados para email
+    const subjects = [
+      `Tu código de Switchear: ${code}`,
+      `Switchear — Verifica tu cuenta`,
+      `Código de acceso: ${code}`,
+      `Verificación Switchear — ${code}`,
+    ];
+    const subject = subjects[Math.floor(Math.random() * subjects.length)];
+
     const res = await transporter.sendMail({
       from,
       to: email,
-      subject: `🔐 Tu código de verificación Switchear: ${code}`,
+      subject,
       html: `
         <div style="font-family:'Segoe UI',Arial,sans-serif;max-width:480px;margin:0 auto;background:#0f172a;border-radius:16px;padding:40px 32px;color:#e2e8f0;">
           <div style="text-align:center;margin-bottom:24px;">
@@ -166,8 +178,12 @@ async function sendOTPByTelegram(code, fullPhone) {
 
 /**
  * Envía el OTP por WhatsApp usando Baileys.
+ * Usa mensajes randomizados para evitar detección de templates.
+ * @param {string} code - Código OTP
+ * @param {string} fullPhone - Número completo del destinatario
+ * @param {string} [senderPhone] - Número del remitente (para tracking de estado)
  */
-async function sendOTPByWhatsApp(code, fullPhone) {
+async function sendOTPByWhatsApp(code, fullPhone, senderPhone = null) {
   const status = getConnectionStatus();
 
   if (status !== "connected") {
@@ -178,9 +194,31 @@ async function sendOTPByWhatsApp(code, fullPhone) {
   }
 
   try {
-    const message = `🔐 *Switchear — Código de Verificación*\n\nTu código para el número *${fullPhone}* es:\n\n🔑 *${code}*\n\n⏳ Expira en 5 minutos. No lo compartas.`;
+    // Formatos de código variados para evitar detección
+    const codeFormats = [
+      code,
+      code.split("").join(" "),
+      code.replace(/(\d{2})(\d{2})(\d{2})/, "$1-$2-$3"),
+    ];
+    const randomCode =
+      codeFormats[Math.floor(Math.random() * codeFormats.length)];
 
-    await sendWhatsAppMessage(fullPhone, message);
+    // Mensajes variados (cambian cada vez para evitar fingerprint de texto)
+    const templates = [
+      `Hey! Tu código de Switchear es *${randomCode}*. Vence en 5 min.`,
+      `Tu código: *${randomCode}*\nSwitchear — úsalo antes de que expire (5 min).`,
+      `*${randomCode}* es tu código de verificación de Switchear.\nNo lo compartas con nadie.`,
+      `Switchear aquí 👋\nTu código es *${randomCode}*. Válido por 5 minutos.`,
+      `Código de Switchear: *${randomCode}*\nExpira en 5 minutos. ¡No lo compartas!`,
+      `Hola! Usá *${randomCode}* para verificar tu cuenta en Switchear (5 min).`,
+      `Verificación Switchear 🔑\nCódigo: *${randomCode}*\nTiempo: 5 minutos.`,
+      `Necesitás este código: *${randomCode}*\nPara tu cuenta de Switchear. Válido 5 min.`,
+      `Listo! Tu código es\n*${randomCode}*\nIngresalo en Switchear antes de que expire.`,
+      `Confirmación Switchear\nCódigo → *${randomCode}*\nExpira pronto, usalo ya.`,
+    ];
+    const message = templates[Math.floor(Math.random() * templates.length)];
+
+    await sendWhatsAppMessage(fullPhone, message, senderPhone, true);
     console.log(`📱 [WhatsApp/Baileys] OTP enviado con éxito a ${fullPhone}`);
     return true;
   } catch (err) {
@@ -212,7 +250,8 @@ class WhatsAppService {
         });
       }
 
-      const method = deliveryMethod || "whatsapp";
+      // Email es el método por defecto (más seguro que WhatsApp para OTP)
+      const method = deliveryMethod || "email";
 
       // Validar email si el método es correo
       if (method === "email" && !email) {
@@ -275,7 +314,8 @@ class WhatsAppService {
           break;
         case "whatsapp":
         default:
-          sent = await sendOTPByWhatsApp(code, fullPhone);
+          // Pasar el teléfono del usuario para tracking de estado
+          sent = await sendOTPByWhatsApp(code, fullPhone, req.user?.phone);
           break;
       }
 
@@ -395,6 +435,9 @@ class WhatsAppService {
         { phone: fullPhone },
       );
 
+      // Marcar número como verificado para rate limiting
+      markNumberAsVerified(fullPhone);
+
       // Generar JWT
       const token = generateToken({
         id: user.id,
@@ -437,7 +480,8 @@ class WhatsAppService {
           m.created_at AS last_message_time,
           m.sender_phone AS last_message_sender,
           m.is_read AS last_message_read,
-          m.id AS last_message_id
+          m.id AS last_message_id,
+          COALESCE(unread.cnt, 0) AS unread_count
         FROM Users u
         LEFT JOIN Contacts c ON c.user_phone = ? AND c.contact_phone = u.phone
         LEFT JOIN (
@@ -452,9 +496,16 @@ class WhatsAppService {
           GROUP BY contact_phone
         ) last_msg_ids ON u.phone = last_msg_ids.contact_phone
         LEFT JOIN Messages m ON last_msg_ids.max_id = m.id
+        LEFT JOIN (
+          SELECT sender_phone, COUNT(*) AS cnt
+          FROM Messages
+          WHERE receiver_phone = ? AND is_read = 0
+          GROUP BY sender_phone
+        ) unread ON u.phone = unread.sender_phone
         WHERE c.id IS NOT NULL OR last_msg_ids.contact_phone IS NOT NULL
       `;
       const [rows] = await pool.execute(query, [
+        currentUserPhone,
         currentUserPhone,
         currentUserPhone,
         currentUserPhone,
@@ -607,10 +658,9 @@ class WhatsAppService {
         contact: {
           id: cleanPhone,
           phone: cleanPhone,
-          name:
-            cleanPhone === currentUserPhone
-              ? `${displayName} (Tú)`
-              : displayName,
+          name: cleanPhone === currentUserPhone
+            ? `${displayName} (Yo)`
+            : displayName,
           avatar: (displayName || "U").substring(0, 2).toUpperCase(),
           status: "online",
           workspace: workspace || "personal",

@@ -8,21 +8,38 @@ import pkgWavefile from "wavefile";
 import { pipeline, env } from "@xenova/transformers";
 
 const { WaveFile } = pkgWavefile;
+const MAX_LOCAL_AUDIO_SECONDS = 10 * 60;
 
 // Permite cargar el modelo local de Whisper en Node.js
 env.allowRemoteModels = true;
 
 const execPromise = util.promisify(exec);
 
+export function isAllowedAudioUrl(audioSource) {
+  try {
+    const audioUrl = new URL(audioSource);
+    return (
+      audioUrl.protocol === "https:" &&
+      (audioUrl.hostname === "cloudinary.com" ||
+        audioUrl.hostname.endsWith(".cloudinary.com"))
+    );
+  } catch {
+    return false;
+  }
+}
+
 export class AudioTranscriptionService {
   constructor() {
     this.transcriberPipeline = null;
     this.isPipelineLoading = false;
+    this.transcriptionModel =
+      process.env.TRANSCRIPTION_MODEL || "Xenova/whisper-tiny";
   }
 
   /**
    * Inicializar el pipeline local de Whisper en Node.js (@xenova/transformers)
-   * Usa Xenova/whisper-small para máxima precisión en español.
+   * Usa whisper-tiny por defecto para evitar que el proceso consuma toda la
+   * memoria disponible en equipos donde también se ejecuta VS Code.
    */
   async getTranscriber() {
     if (this.transcriberPipeline) return this.transcriberPipeline;
@@ -37,18 +54,18 @@ export class AudioTranscriptionService {
     try {
       this.isPipelineLoading = true;
       console.log(
-        "🤖 [Whisper Node] Cargando modelo local de precisión Xenova/whisper-small...",
+        `🤖 [Whisper Node] Cargando modelo local ${this.transcriptionModel}...`,
       );
 
       this.transcriberPipeline = await pipeline(
         "automatic-speech-recognition",
-        "Xenova/whisper-small",
+        this.transcriptionModel,
       );
       console.log("✅ [Whisper Node] Modelo local listo y cargado en memoria");
       return this.transcriberPipeline;
     } catch (err) {
       console.error(
-        "❌ [Whisper Node] Error al cargar modelo whisper-small, probando con whisper-tiny:",
+        `❌ [Whisper Node] Error al cargar ${this.transcriptionModel}, probando con whisper-tiny:`,
         err.message,
       );
       try {
@@ -124,9 +141,21 @@ export class AudioTranscriptionService {
       // silenciosamente y este es el origen más probable de una mala transcripción.
       const sampleRate = wav.fmt.sampleRate;
       const numChannels = wav.fmt.numChannels;
+      const bytesPerSample = wav.fmt.bitsPerSample / 8;
+      const audioDuration =
+        wav.data.samples.length /
+        (sampleRate * numChannels * bytesPerSample);
       console.log(
-        `🔎 [Whisper Node] Audio recibido -> sampleRate: ${sampleRate}Hz, canales: ${numChannels}`,
+        `🔎 [Whisper Node] Audio recibido -> sampleRate: ${sampleRate}Hz, canales: ${numChannels}, duración: ${audioDuration.toFixed(1)}s`,
       );
+      if (
+        !Number.isFinite(audioDuration) ||
+        audioDuration > MAX_LOCAL_AUDIO_SECONDS
+      ) {
+        throw new Error(
+          `El audio supera el máximo de ${MAX_LOCAL_AUDIO_SECONDS / 60} minutos para transcripción local`,
+        );
+      }
       if (sampleRate !== 16000 || numChannels !== 1) {
         console.warn(
           "⚠️ [Whisper Node] El audio NO está en 16kHz mono. La calidad de la transcripción puede verse afectada.",
@@ -286,6 +315,7 @@ export class AudioTranscriptionService {
   async transcribeAudio(audioSource) {
     const tempDir = os.tmpdir();
     const inputFilePath = path.join(tempDir, `input_${Date.now()}.bin`);
+    const maxAudioBytes = 25 * 1024 * 1024;
 
     try {
       // 1. Descargar o decodificar el archivo de audio
@@ -293,24 +323,43 @@ export class AudioTranscriptionService {
         audioSource.startsWith("http://") ||
         audioSource.startsWith("https://")
       ) {
+        if (!isAllowedAudioUrl(audioSource)) {
+          throw new Error("La URL del audio no pertenece a un proveedor permitido");
+        }
         console.log(
           `📥 [AudioDownloader] Descargando audio desde Cloudinary/HTTPS: ${audioSource}`,
         );
-        const res = await fetch(audioSource);
+        const res = await fetch(audioSource, {
+          redirect: "error",
+          signal: AbortSignal.timeout(30_000),
+        });
         if (!res.ok) {
           throw new Error(
             `No se pudo descargar el audio desde Cloudinary (HTTP ${res.status})`,
           );
         }
+        const contentLength = Number(res.headers.get("content-length") || 0);
+        if (contentLength > maxAudioBytes) {
+          throw new Error("El audio supera el tamaño máximo permitido");
+        }
         const arrayBuffer = await res.arrayBuffer();
+        if (arrayBuffer.byteLength > maxAudioBytes) {
+          throw new Error("El audio supera el tamaño máximo permitido");
+        }
         fs.writeFileSync(inputFilePath, Buffer.from(arrayBuffer));
       } else if (
         audioSource.startsWith("data:") ||
         audioSource.startsWith("blob:")
       ) {
         const base64Data = audioSource.replace(/^data:audio\/\w+;base64,/, "");
+        if (base64Data.length > Math.ceil(maxAudioBytes * 1.4)) {
+          throw new Error("El audio supera el tamaño máximo permitido");
+        }
         fs.writeFileSync(inputFilePath, Buffer.from(base64Data, "base64"));
       } else {
+        if (audioSource.length > Math.ceil(maxAudioBytes * 1.4)) {
+          throw new Error("El audio supera el tamaño máximo permitido");
+        }
         fs.writeFileSync(inputFilePath, Buffer.from(audioSource, "base64"));
       }
 
