@@ -168,16 +168,26 @@ const tables = async () => {
 
   try {
     conn = await pool.getConnection();
-    const [rows] = await conn.query("SELECT COUNT(*) as count FROM Admins");
-    if (rows[0].count === 0) {
-      const hashedPassword = await bcrypt.hash("123456", SALT_ROUNDS);
+    const adminUsername = process.env.ADMIN_USERNAME || "admin";
+    const adminPassword = process.env.ADMIN_PASSWORD;
+
+    if (adminPassword) {
+      const hashedPassword = await bcrypt.hash(adminPassword, SALT_ROUNDS);
       await conn.query(
-        "INSERT INTO Admins (username, password) VALUES (?, ?)",
-        ["admin", hashedPassword],
+        `INSERT INTO Admins (username, password) VALUES (?, ?)
+         ON DUPLICATE KEY UPDATE password = VALUES(password)`,
+        [adminUsername, hashedPassword],
       );
       console.log(
-        "✅ Creado usuario administrador por defecto (admin / 123456)",
+        `✅ Administrador ${adminUsername} configurado desde ADMIN_PASSWORD`,
       );
+    } else {
+      const [rows] = await conn.query("SELECT COUNT(*) as count FROM Admins");
+      if (rows[0].count === 0) {
+        console.warn(
+          "⚠️ No se creó el administrador: define ADMIN_PASSWORD en el entorno",
+        );
+      }
     }
   } catch (err) {
     console.error("Error al crear admin por defecto:", err.message);
