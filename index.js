@@ -21,11 +21,16 @@ const PORT = process.env.PORT || 4000;
 
 // ── CORS ──────────────────────────────────────────────────────────
 const ORIGINS = [
+  // Vite during local development.
   "http://localhost:5173",
   "http://127.0.0.1:5173",
+  // Capacitor Android uses capacitor://localhost or https://localhost
+  // depending on the WebView/runtime version. Keep both explicit.
   "capacitor://localhost",
   "http://localhost",
   "https://localhost",
+  // Capacitor iOS, kept for future mobile builds.
+  "ionic://localhost",
   "https://swintchear-front.vercel.app",
 ];
 
