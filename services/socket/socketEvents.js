@@ -1,7 +1,10 @@
 import pool from "../libs/db.js";
 import { uploadImages, uploadAudio, uploadFile } from "../utils/cloudinaryUpload.js";
 import { decodeToken } from "../libs/jwt.js";
-import { sendUserWhatsAppMessage } from "../libs/userWhatsAppManager.js";
+import {
+  normalizePhoneNumber,
+  sendUserWhatsAppMessage,
+} from "../libs/userWhatsAppManager.js";
 
 /**
  * Registra todos los eventos de Socket.io.
@@ -34,7 +37,12 @@ export function registerSocketEvents(io) {
       return next(new Error("Autenticación requerida"));
     }
     const payload = decodeToken(token);
-    if (!payload) {
+    if (
+      !payload
+      || payload.role === "admin"
+      || payload.id == null
+      || !normalizePhoneNumber(payload.phone)
+    ) {
       return next(new Error("Token inválido o expirado"));
     }
     socket.user = payload;
@@ -47,13 +55,15 @@ export function registerSocketEvents(io) {
     // ── El cliente se une a su sala personal (su número de teléfono) ──
     socket.on("join", async (phone) => {
       // Validar que el phone del token coincida con el phone que intenta unirse
-      if (socket.user.phone !== phone) {
+      const authenticatedPhone = normalizePhoneNumber(socket.user.phone);
+      const requestedPhone = normalizePhoneNumber(phone);
+      if (!authenticatedPhone || !requestedPhone || authenticatedPhone !== requestedPhone) {
         socket.emit("error", { message: "No autorizado para esta sala" });
         return;
       }
 
-      socket.phone = phone;
-      socket.join(phone);
+      socket.phone = authenticatedPhone;
+      socket.join(authenticatedPhone);
       if (socket.user.id != null) socket.join(`user:${socket.user.id}`);
       console.log(`📱 ${phone} se unió a su sala`);
 
@@ -61,19 +71,19 @@ export function registerSocketEvents(io) {
       try {
         const [groups] = await pool.execute(
           "SELECT group_id FROM GroupMembers WHERE user_phone = ?",
-          [phone],
+          [authenticatedPhone],
         );
         for (const g of groups) {
           socket.join(`group:${g.group_id}`);
-          console.log(`👥 ${phone} se unió a la sala del grupo ${g.group_id}`);
+          console.log(`👥 ${authenticatedPhone} se unió a la sala del grupo ${g.group_id}`);
         }
       } catch (err) {
         console.error("Error al unirse a salas de grupos:", err.message);
       }
 
-      const existingSockets = activeUsers.get(phone) ?? new Set();
+      const existingSockets = activeUsers.get(authenticatedPhone) ?? new Set();
       existingSockets.add(socket.id);
-      activeUsers.set(phone, existingSockets);
+      activeUsers.set(authenticatedPhone, existingSockets);
 
       // Informar a TODOS cuáles usuarios están en línea (incluyendo al que acaba de conectar)
       io.emit("active_users", {
@@ -82,7 +92,7 @@ export function registerSocketEvents(io) {
 
       // Si es la primera conexión del usuario, avisar al resto
       if (existingSockets.size === 1) {
-        broadcastStatus({ phone, status: "online", lastSeen: null });
+        broadcastStatus({ phone: authenticatedPhone, status: "online", lastSeen: null });
       }
     });
 
@@ -242,7 +252,7 @@ export function registerSocketEvents(io) {
                 text: msgText,
                 audio: msgAudio,
                 files: msgFiles,
-              });
+              }, socket.phone);
               socket.emit("whatsapp_message_sent", {
                 messageId: result.insertId,
                 receiverPhone,

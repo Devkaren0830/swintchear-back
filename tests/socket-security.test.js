@@ -21,6 +21,7 @@ vi.mock("../services/utils/cloudinaryUpload.js", () => ({
 }));
 
 const { registerSocketEvents } = await import("../services/socket/socketEvents.js");
+const { normalizePhoneNumber, phoneFromJid } = await import("../services/libs/userWhatsAppManager.js");
 
 function createSocket() {
   const handlers = new Map();
@@ -139,5 +140,32 @@ describe("Autorización de eventos Socket.io", () => {
       error: "Identidad no válida",
     });
     expect(executeMock).not.toHaveBeenCalled();
+  });
+
+  it("normaliza los teléfonos con código de país antes de aislar la sala", async () => {
+    expect(normalizePhoneNumber("+57 300 123 4567")).toBe("+573001234567");
+    expect(phoneFromJid("573001234567:0@s.whatsapp.net")).toBe("+573001234567");
+
+    const { socket } = await connectedSocket();
+    expect(socket.phone).toBe("+573001234567");
+    expect(socket.join).toHaveBeenCalledWith("+573001234567");
+  });
+
+  it("rechaza sockets administrativos en el canal de usuarios", async () => {
+    decodeTokenMock.mockReturnValue({ id: 99, role: "admin" });
+    const socket = createSocket();
+    const io = createIo(socket);
+    registerSocketEvents(io);
+
+    let error;
+    await new Promise((resolve) => {
+      socket.authMiddleware(socket, (middlewareError) => {
+        error = middlewareError;
+        resolve();
+      });
+    });
+
+    expect(error).toEqual(expect.any(Error));
+    expect(error.message).toBe("Token inválido o expirado");
   });
 });

@@ -20,10 +20,29 @@ import {
   getUserWhatsAppStatus,
   logoutUserWhatsApp,
   sendUserWhatsAppMessage,
+  normalizePhoneNumber,
+  PHONE_MISMATCH_CODE,
+  USER_IDENTITY_MISMATCH_CODE,
 } from "../libs/userWhatsAppManager.js";
 
 const router = Router();
 const svc = new WhatsAppService();
+
+// Admin JWTs are valid for administration routes but never identify a
+// personal WhatsApp session. Keep userId and phone bound to the same JWT.
+const checkPersonalUserToken = (req, res, next) => {
+  if (
+    req.user?.role === "admin"
+    || req.user?.id == null
+    || !normalizePhoneNumber(req.user?.phone)
+  ) {
+    return res.status(403).json({
+      success: false,
+      error: "Se requiere una sesión de usuario para gestionar WhatsApp.",
+    });
+  }
+  next();
+};
 
 // Rate limiter estricto para autenticación: 15 requests por 15 minutos por IP
 const authLimiter = rateLimit({
@@ -938,18 +957,31 @@ router.get("/whatsapp-queue", checkAdminToken, (req, res) => {
 });
 
 // ── WhatsApp personal del usuario autenticado ───────────────────
-router.get("/me/whatsapp/status", checkToken, async (req, res) => {
+router.get("/me/whatsapp/status", checkToken, checkPersonalUserToken, async (req, res) => {
   try {
-    await ensureUserWhatsApp(req.user.id);
+    await ensureUserWhatsApp(req.user.id, req.user.phone);
     const state = getUserWhatsAppStatus(req.user.id);
     const qr = state.qr ? await (await import("qrcode")).toDataURL(state.qr, { width: 300 }) : null;
+    if (state.status === "phone_mismatch") {
+      return res.status(409).json({
+        success: false,
+        status: state.status,
+        connected: false,
+        qr: null,
+        error: state.error,
+        code: PHONE_MISMATCH_CODE,
+      });
+    }
     res.json({ success: true, connected: state.status === "connected", status: state.status, qr });
   } catch (error) {
+    if (error.code === USER_IDENTITY_MISMATCH_CODE) {
+      return res.status(403).json({ success: false, error: error.message, code: error.code });
+    }
     res.status(500).json({ success: false, message: "No se pudo iniciar WhatsApp" });
   }
 });
 
-router.post("/me/whatsapp/logout", checkToken, async (req, res) => {
+router.post("/me/whatsapp/logout", checkToken, checkPersonalUserToken, async (req, res) => {
   try {
     await logoutUserWhatsApp(req.user.id);
     res.json({ success: true, status: "disconnected" });
@@ -958,11 +990,11 @@ router.post("/me/whatsapp/logout", checkToken, async (req, res) => {
   }
 });
 
-router.post("/me/whatsapp/send", checkToken, async (req, res) => {
+router.post("/me/whatsapp/send", checkToken, checkPersonalUserToken, async (req, res) => {
   const { phone, text } = req.body;
   if (!phone || !text?.trim()) return res.status(400).json({ success: false, message: "phone y text son requeridos" });
   try {
-    const result = await sendUserWhatsAppMessage(req.user.id, phone, text.trim());
+    const result = await sendUserWhatsAppMessage(req.user.id, phone, text.trim(), req.user.phone);
     res.json({ success: true, messageId: result.key?.id });
   } catch (error) {
     res.status(503).json({ success: false, message: error.message });

@@ -25,6 +25,7 @@ const ORIGINS = [
   "http://127.0.0.1:5173",
   "capacitor://localhost",
   "http://localhost",
+  "https://localhost",
   "https://swintchear-front.vercel.app",
 ];
 

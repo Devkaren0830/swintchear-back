@@ -13,11 +13,27 @@ import { spawn } from "child_process";
 import { useMySQLAuthState } from "./whatsappAuthState.js";
 import pool from "./db.js";
 import { uploadAudio, uploadFile } from "../utils/cloudinaryUpload.js";
+import { parsePhoneNumberFromString } from "libphonenumber-js";
 
 const sessions = new Map();
 let io = null;
 const seenMessages = new Map();
 const recentOutgoing = new Map();
+const PHONE_MISMATCH_CODE = "WHATSAPP_PHONE_MISMATCH";
+const USER_IDENTITY_MISMATCH_CODE = "USER_IDENTITY_MISMATCH";
+const PHONE_MISMATCH_MESSAGE =
+  "El número de WhatsApp vinculado debe coincidir con el teléfono de tu cuenta.";
+
+/**
+ * Returns an E.164 number. WhatsApp and user records must include a country
+ * code; accepting a local number here would make the account binding
+ * ambiguous.
+ */
+function normalizePhoneNumber(phone) {
+  if (typeof phone !== "string" || !phone.trim().startsWith("+")) return null;
+  const parsed = parsePhoneNumberFromString(phone.trim());
+  return parsed?.isValid() ? parsed.number : null;
+}
 
 async function convertAudioToWhatsAppFormat(buffer, inputExtension = "webm") {
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "swintchear-audio-"));
@@ -54,15 +70,18 @@ async function convertAudioToWhatsAppFormat(buffer, inputExtension = "webm") {
 function phoneFromJid(...jids) {
   for (const jid of jids) {
     if (typeof jid !== "string") continue;
-    const [value, type] = jid.split("@");
-    if (type === "s.whatsapp.net" && /^\d+$/.test(value)) return `+${value}`;
+    const [rawValue, type] = jid.split("@");
+    if (type !== "s.whatsapp.net") continue;
+    // Baileys can include a device suffix (for example 573...:0@s.whatsapp.net).
+    const value = rawValue?.split(":")[0];
+    if (/^\d+$/.test(value)) return normalizePhoneNumber(`+${value}`) || `+${value}`;
   }
   return null;
 }
 
 const stateFor = (userId) => sessions.get(String(userId)) || {
-  status: "disconnected", qr: null, socket: null, connecting: false, timer: null,
-  healthTimer: null, processing: Promise.resolve(), stopped: false,
+  status: "disconnected", qr: null, error: null, socket: null, connecting: false,
+  timer: null, healthTimer: null, processing: Promise.resolve(), stopped: false,
 };
 
 function emit(userId, payload) {
@@ -118,15 +137,75 @@ function unwrapWhatsAppMessage(message) {
   return content || {};
 }
 
-async function start(userId) {
+async function rejectMismatchedPhone(id, session, sock, linkedPhone) {
+  const error = new Error(PHONE_MISMATCH_MESSAGE);
+  error.code = PHONE_MISMATCH_CODE;
+  error.expectedPhone = session.ownerPhone;
+  error.linkedPhone = linkedPhone;
+
+  session.stopped = true;
+  session.connecting = false;
+  session.status = "phone_mismatch";
+  session.error = error.message;
+  session.qr = null;
+  clearTimeout(session.timer);
+  clearInterval(session.healthTimer);
+  session.timer = null;
+  session.healthTimer = null;
+  if (session.socket === sock) session.socket = null;
+
+  // Stop the Baileys transport before deleting its keys. The stopped flag
+  // prevents the resulting "close" event from scheduling a reconnect.
+  try { await sock.logout?.(); } catch (logoutError) {
+    console.error(`Error cerrando sesión WhatsApp (${id}):`, logoutError.message);
+  }
+  try { sock.ws?.close(); } catch (closeError) {
+    console.error(`Error cerrando WhatsApp (${id}):`, closeError.message);
+  }
+  try {
+    const auth = await useMySQLAuthState(`user:${id}`);
+    await auth.clearAuth();
+  } catch (clearError) {
+    console.error(`Error limpiando credenciales WhatsApp (${id}):`, clearError.message);
+  }
+  sessions.set(id, session);
+  emit(id, {
+    status: session.status,
+    qr: null,
+    error: error.message,
+    code: error.code,
+  });
+  return error;
+}
+
+async function start(userId, expectedPhone = null) {
   const id = String(userId);
   const current = stateFor(id);
+  const normalizedExpectedPhone = expectedPhone
+    ? normalizePhoneNumber(expectedPhone)
+    : null;
+  if (expectedPhone && !normalizedExpectedPhone) {
+    const error = new Error("El teléfono de la cuenta debe incluir un código de país válido.");
+    error.code = USER_IDENTITY_MISMATCH_CODE;
+    throw error;
+  }
+  if (
+    normalizedExpectedPhone
+    && current.ownerPhone
+    && current.ownerPhone !== normalizedExpectedPhone
+  ) {
+    const error = new Error("La sesión de WhatsApp no pertenece al usuario autenticado.");
+    error.code = USER_IDENTITY_MISMATCH_CODE;
+    throw error;
+  }
+  if (current.status === "phone_mismatch") return current;
   if (current.connecting || current.status === "connected" || current.status === "waiting_qr") return current;
   const session = {
     ...current,
     connecting: true,
     status: "connecting",
     qr: null,
+    error: null,
     stopped: false,
   };
   sessions.set(id, session);
@@ -134,8 +213,13 @@ async function start(userId) {
   emit(id, { status: session.status, qr: null });
   try {
     const [users] = await pool.execute("SELECT phone FROM Users WHERE id = ?", [id]);
-    const ownerPhone = users[0]?.phone;
-    if (!ownerPhone) throw new Error("Usuario WhatsApp no encontrado");
+    const ownerPhone = normalizePhoneNumber(users[0]?.phone);
+    if (!ownerPhone) throw new Error("El teléfono del usuario no tiene un código de país válido.");
+    if (normalizedExpectedPhone && ownerPhone !== normalizedExpectedPhone) {
+      const error = new Error("La identidad del usuario autenticado no coincide con su cuenta.");
+      error.code = USER_IDENTITY_MISMATCH_CODE;
+      throw error;
+    }
     session.ownerPhone = ownerPhone;
     const { state, saveCreds } = await useMySQLAuthState(`user:${id}`);
     const { version } = await fetchLatestBaileysVersion();
@@ -145,7 +229,9 @@ async function start(userId) {
       markOnlineOnConnect: false, syncFullHistory: false, keepAliveIntervalMs: 30000,
     });
     session.socket = sock;
-    sock.ev.on("creds.update", saveCreds);
+    sock.ev.on("creds.update", () => {
+      if (!session.stopped) saveCreds();
+    });
     sock.ev.on("messages.upsert", ({ messages }) => {
       session.processing = session.processing
         .then(() => processMessages(id, sock, messages))
@@ -159,6 +245,13 @@ async function start(userId) {
         emit(id, { status: session.status, qr: session.qr });
       }
       if (update.connection === "open") {
+        const linkedPhone = phoneFromJid(sock.user?.id, sock.user?.jid);
+        if (linkedPhone !== session.ownerPhone) {
+          rejectMismatchedPhone(id, session, sock, linkedPhone).catch((error) => {
+            console.error(`Error validando el teléfono WhatsApp (${id}):`, error.message);
+          });
+          return;
+        }
         clearTimeout(session.timer);
         session.timer = null;
         session.status = "connected"; session.qr = null; session.connecting = false;
@@ -183,8 +276,9 @@ async function start(userId) {
     });
     return session;
   } catch (error) {
-    session.connecting = false; session.status = "disconnected"; sessions.set(id, session);
-    emit(id, { status: session.status, qr: null });
+    session.connecting = false; session.status = "disconnected"; session.error = error.message;
+    sessions.set(id, session);
+    emit(id, { status: session.status, qr: null, error: error.message });
     throw error;
   }
 }
@@ -294,7 +388,13 @@ async function processMessages(userId, sock, messages = []) {
 }
 
 export function setUserWhatsAppSocketIO(socketIO) { io = socketIO; }
-export { phoneFromJid };
+export {
+  normalizePhoneNumber,
+  phoneFromJid,
+  PHONE_MISMATCH_CODE,
+  PHONE_MISMATCH_MESSAGE,
+  USER_IDENTITY_MISMATCH_CODE,
+};
 export function getUserWhatsAppStatus(userId) {
   const s = stateFor(userId);
   if (s.status === "connected" && !isSocketOpen(s)) {
@@ -302,9 +402,11 @@ export function getUserWhatsAppStatus(userId) {
     s.connecting = false;
     scheduleReconnect(String(userId), s);
   }
-  return { status: s.status, qr: s.qr };
+  return { status: s.status, qr: s.qr, error: s.error || null };
 }
-export async function ensureUserWhatsApp(userId) { return start(userId); }
+export async function ensureUserWhatsApp(userId, expectedPhone = null) {
+  return start(userId, expectedPhone);
+}
 export async function logoutUserWhatsApp(userId) {
   const id = String(userId); const s = stateFor(id);
   s.stopped = true;
@@ -329,20 +431,39 @@ async function downloadRemoteMedia(url) {
   };
 }
 
-export async function sendUserWhatsAppMessage(userId, phone, payload) {
+export async function sendUserWhatsAppMessage(userId, phone, payload, expectedPhone = null) {
+  const normalizedExpectedPhone = expectedPhone
+    ? normalizePhoneNumber(expectedPhone)
+    : null;
   const s = stateFor(userId);
+  if (
+    expectedPhone
+    && (!normalizedExpectedPhone || (s.ownerPhone && s.ownerPhone !== normalizedExpectedPhone))
+  ) {
+    const error = new Error("La sesión de WhatsApp no pertenece al usuario autenticado.");
+    error.code = USER_IDENTITY_MISMATCH_CODE;
+    throw error;
+  }
+  if (s.status === "phone_mismatch") {
+    const error = new Error(PHONE_MISMATCH_MESSAGE);
+    error.code = PHONE_MISMATCH_CODE;
+    throw error;
+  }
   if (!s.socket || s.status !== "connected" || !isSocketOpen(s)) {
     s.socket = null;
     s.connecting = false;
     scheduleReconnect(String(userId), s);
     throw new Error("WhatsApp perdió la conexión; reconectando automáticamente");
   }
-  const normalizedPhone = String(phone).replace(/\D/g, "");
-  const jid = `${normalizedPhone}@s.whatsapp.net`;
+  const normalizedPhone = normalizePhoneNumber(phone);
+  if (!normalizedPhone) {
+    throw new Error("El número destinatario debe incluir un código de país válido.");
+  }
+  const jid = `${normalizedPhone.slice(1)}@s.whatsapp.net`;
   const text = typeof payload === "string" ? payload : payload.text || "";
   const type = typeof payload === "string" ? "text" : payload.type || "text";
   const dedupeText = text || payload.fileName || payload.files?.[0]?.name || type;
-  recentOutgoing.set(`${userId}:${normalizedPhone}:${dedupeText}`, Date.now());
+  recentOutgoing.set(`${userId}:${normalizedPhone.slice(1)}:${dedupeText}`, Date.now());
   if (type === "audio" && payload.audio) {
     const remoteAudio = await downloadRemoteMedia(payload.audio);
     const audio = await convertAudioToWhatsAppFormat(
