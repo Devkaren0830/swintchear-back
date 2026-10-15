@@ -14,11 +14,33 @@ const dnsLookup = promisify(dns.lookup);
  * (así el TLS/SNI valida contra el dominio real, no contra una IP).
  */
 const ipv4Lookup = (hostname, options, callback) => {
-  dnsLookup(hostname, { ...options, family: 4 }, callback);
+  dnsLookup(hostname, { ...options, family: 4 }).then(
+    (result) => {
+      const addresses = Array.isArray(result) ? result : [result];
+      const relayAddress = addresses[0];
+      if (hostname === smtpConnectionInfo.host) {
+        smtpConnectionInfo.resolvedIp = relayAddress?.address || null;
+      }
+
+      if (Array.isArray(result)) {
+        callback(null, result);
+      } else {
+        callback(null, result.address, result.family);
+      }
+    },
+    callback,
+  );
 };
 
 let emailTransporter;
 let smtpConnectionInfo = { host: null, resolvedIp: null, usedIPv4: false };
+
+export function isUnauthorizedSmtpIpError(error) {
+  return (
+    Number(error?.responseCode) === 525 ||
+    /unauthorized ip address/i.test(error?.message || "")
+  );
+}
 
 async function createTransporter() {
   const host = process.env.SMTP_HOST || "smtp-relay.brevo.com";
@@ -60,7 +82,7 @@ export async function verifyEmailConnection(maxAttempts = 5) {
 
   if (!process.env.SMTP_HOST || !user || !pass) {
     console.log(
-      "⚠️  SMTP/Brevo no configurado: se usará el modo [Email Simulado] (OTP en logs).",
+      "⚠️  SMTP/Brevo no configurado: el envío simulado solo está habilitado en desarrollo.",
     );
     return false;
   }
@@ -72,7 +94,8 @@ export async function verifyEmailConnection(maxAttempts = 5) {
       await emailTransporter.verify();
       console.log(
         `✅ Conexión SMTP (Brevo) verificada correctamente → ${smtpConnectionInfo.host} ` +
-          `(IP usada: ${smtpConnectionInfo.resolvedIp}, IPv4 forzado: ${smtpConnectionInfo.usedIPv4 ? "SÍ" : "NO — fallback"})`,
+          `(IP del relay SMTP: ${smtpConnectionInfo.resolvedIp || "no disponible"}, ` +
+          `IPv4 forzado: ${smtpConnectionInfo.usedIPv4 ? "SÍ" : "NO — fallback"})`,
       );
       return true;
     } catch (err) {
@@ -80,6 +103,13 @@ export async function verifyEmailConnection(maxAttempts = 5) {
         `❌ [Intento ${attempt}/${maxAttempts}] Error al conectar con SMTP:`,
         err.message,
       );
+
+      if (isUnauthorizedSmtpIpError(err)) {
+        console.error(
+          "⚠️ Brevo rechazó la IP de salida del servidor. Autorízala en la configuración de seguridad SMTP de Brevo.",
+        );
+        return false;
+      }
 
       const ipMatch = err.message.match(/[\da-fA-F:]+:[\da-fA-F:]+/);
       if (ipMatch) {
@@ -91,7 +121,8 @@ export async function verifyEmailConnection(maxAttempts = 5) {
       if (attempt === maxAttempts) {
         console.warn(
           `⚠️  No se pudo verificar SMTP tras ${maxAttempts} intentos. ` +
-            `Estado final → IPv4 forzado: ${smtpConnectionInfo.usedIPv4 ? "SÍ" : "NO"}, IP: ${smtpConnectionInfo.resolvedIp}`,
+            `Estado final → IPv4 forzado: ${smtpConnectionInfo.usedIPv4 ? "SÍ" : "NO"}, ` +
+            `IP del relay SMTP: ${smtpConnectionInfo.resolvedIp || "no disponible"}`,
         );
         return false;
       }

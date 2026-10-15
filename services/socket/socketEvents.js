@@ -4,13 +4,124 @@ import { decodeToken } from "../libs/jwt.js";
 import {
   normalizePhoneNumber,
   sendUserWhatsAppMessage,
+  setUserWhatsAppDeliveryProcessor,
 } from "../libs/userWhatsAppManager.js";
+
+const whatsappDeliveryQueues = new Map();
+
+const parseMessageJson = (value, fieldName) => {
+  if (typeof value !== "string") return value;
+  try {
+    return JSON.parse(value);
+  } catch (error) {
+    throw new Error(`No se pudieron leer las ${fieldName} guardadas: ${error.message}`);
+  }
+};
+
+const processPendingWhatsAppMessages = async (userId, io) => {
+  const [rows] = await pool.execute(
+    `SELECT m.id, m.sender_phone, m.receiver_phone, m.text, m.type, m.audio, m.files, m.images
+     FROM Messages m
+     JOIN Users u ON u.phone = m.sender_phone
+     WHERE u.id = ? AND m.whatsapp_delivery_status = 'pending'
+     ORDER BY m.created_at ASC, m.id ASC
+     LIMIT 50`,
+    [userId],
+  );
+
+  if (rows.length > 0) {
+    console.log(`📤 [Cola WhatsApp] user=${userId}: ${rows.length} mensaje(s) pendiente(s)`);
+  }
+
+  for (const message of rows) {
+    const [claim] = await pool.execute(
+      `UPDATE Messages
+       SET whatsapp_delivery_status = 'sending', whatsapp_delivery_error = NULL
+       WHERE id = ? AND whatsapp_delivery_status = 'pending'`,
+      [message.id],
+    );
+    if (claim.affectedRows !== 1) continue;
+
+    const emitStatus = (status, error = null) => {
+      io.to(`user:${userId}`).emit("whatsapp_delivery_status", {
+        messageId: message.id,
+        receiverPhone: message.receiver_phone,
+        status,
+        error,
+      });
+    };
+    emitStatus("sending");
+
+    try {
+      const result = await sendUserWhatsAppMessage(
+        userId,
+        message.receiver_phone,
+        {
+          type: message.type,
+          text: message.text,
+          audio: message.audio,
+          files: parseMessageJson(message.files, "archivos"),
+          images: parseMessageJson(message.images, "imágenes"),
+        },
+        message.sender_phone,
+      );
+      const whatsappMessageId = result?.key?.id;
+      await pool.execute(
+        `UPDATE Messages
+         SET whatsapp_delivery_status = 'sent',
+             whatsapp_delivery_error = NULL,
+             whatsapp_delivered_at = CURRENT_TIMESTAMP,
+             whatsapp_message_id = ?
+         WHERE id = ? AND whatsapp_delivery_status = 'sending'`,
+        [whatsappMessageId || null, message.id],
+      );
+      emitStatus("sent");
+    } catch (error) {
+      const isNotReady = error.code === "WHATSAPP_NOT_READY";
+      const status = isNotReady ? "pending" : "failed";
+      await pool.execute(
+        `UPDATE Messages
+         SET whatsapp_delivery_status = ?, whatsapp_delivery_error = ?
+         WHERE id = ? AND whatsapp_delivery_status = 'sending'`,
+        [status, error.message, message.id],
+      );
+      emitStatus(status, error.message);
+      if (isNotReady) {
+        console.log(`⏸️ [Cola WhatsApp] Mensaje ${message.id} en pausa (no listo): ${error.message}`);
+        break;
+      }
+      console.error(
+        `No se pudo entregar a WhatsApp el mensaje ${message.id}:`,
+        error.message,
+      );
+    }
+  }
+};
+
+const enqueuePendingWhatsAppMessages = (userId, io) => {
+  const id = String(userId);
+  const previous = whatsappDeliveryQueues.get(id) || Promise.resolve();
+  const current = previous
+    .catch((error) => {
+      console.error(`Falló la cola WhatsApp (${id}):`, error.message);
+    })
+    .then(() => processPendingWhatsAppMessages(id, io));
+  whatsappDeliveryQueues.set(id, current);
+  return current.finally(() => {
+    if (whatsappDeliveryQueues.get(id) === current) {
+      whatsappDeliveryQueues.delete(id);
+    }
+  });
+};
 
 /**
  * Registra todos los eventos de Socket.io.
  * @param {import("socket.io").Server} io
  */
 export function registerSocketEvents(io) {
+  setUserWhatsAppDeliveryProcessor((userId) =>
+    enqueuePendingWhatsAppMessages(userId, io),
+  );
   const activeUsers = new Map();
 
   const isRecipientAwayWithChatOpen = (recipientPhone, senderPhone) => {
@@ -128,9 +239,18 @@ export function registerSocketEvents(io) {
         const msgVideos = videos ?? null;
         let msgFiles = files ?? null;
 
-        if (msgType === "image" && msgImages) {
+        if (msgType === "image") {
+          if (!Array.isArray(msgImages) || msgImages.length === 0) {
+            socket.emit("message_error", {
+              error: "Se requiere una imagen para enviar este mensaje",
+            });
+            return;
+          }
           try {
-            msgImages = await uploadImages(images);
+            msgImages = await uploadImages(msgImages);
+            if (!Array.isArray(msgImages) || msgImages.length === 0) {
+              throw new Error("La carga no devolvió imágenes disponibles.");
+            }
           } catch (error) {
             console.error("Error uploading images:", error.message);
             socket.emit("message_error", {
@@ -180,6 +300,20 @@ export function registerSocketEvents(io) {
         }
 
         try {
+          const recipientHasAwayChatOpen = isRecipientAwayWithChatOpen(
+            receiverPhone,
+            senderPhone,
+          );
+          const shouldDeliverToWhatsApp =
+            receiverPhone !== senderPhone
+            && !recipientHasAwayChatOpen
+            && (
+              (msgType === "text" && msgText)
+              || (msgType === "image" && msgImages?.length)
+              || (msgType === "audio" && msgAudio)
+              || (msgType === "file" && msgFiles?.length)
+            );
+
           // 1. Guardar en la base de datos
           const normalizedClientMessageId = typeof clientMessageId === "string"
             && clientMessageId.length <= 100
@@ -187,8 +321,8 @@ export function registerSocketEvents(io) {
             : null;
           const [result] = await pool.execute(
             `INSERT INTO Messages
-              (sender_phone, receiver_phone, text, type, audio, files, reply_to_id, client_message_id)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+              (sender_phone, receiver_phone, text, type, audio, files, reply_to_id, client_message_id, whatsapp_delivery_status, images)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON DUPLICATE KEY UPDATE id = LAST_INSERT_ID(id)`,
             [
               senderPhone,
@@ -199,10 +333,18 @@ export function registerSocketEvents(io) {
               msgFiles ? JSON.stringify(msgFiles) : null,
               replyToId || null,
               normalizedClientMessageId,
+              shouldDeliverToWhatsApp ? "pending" : "not_required",
+              msgImages ? JSON.stringify(msgImages) : null,
             ],
           );
+          const [deliveryRows] = await pool.execute(
+            "SELECT whatsapp_delivery_status, whatsapp_delivery_error FROM Messages WHERE id = ?",
+            [result.insertId],
+          );
+          const deliveryStatus = deliveryRows[0]?.whatsapp_delivery_status
+            || (shouldDeliverToWhatsApp ? "pending" : "not_required");
 
-          const message = {
+          let message = {
             id: result.insertId,
             senderPhone,
             receiverPhone,
@@ -215,6 +357,8 @@ export function registerSocketEvents(io) {
             isRead: false,
             replyToId: replyToId || null,
             clientMessageId: normalizedClientMessageId,
+            whatsappDeliveryStatus: deliveryStatus,
+            whatsappDeliveryError: deliveryRows[0]?.whatsapp_delivery_error || null,
             time: new Date().toLocaleTimeString("es-CO", {
               hour: "2-digit",
               minute: "2-digit",
@@ -222,45 +366,19 @@ export function registerSocketEvents(io) {
             createdAt: new Date().toISOString(),
           };
 
-          // 2. Entregar al destinatario (su sala)
-          if (receiverPhone !== senderPhone) {
-            io.to(receiverPhone).emit("receive_message", message);
-          }
-
-          // 3. Confirmar al remitente (para actualizar su UI)
-          socket.emit("message_sent", message);
-
-          // Mantener sincronizada la conversación con el WhatsApp personal.
-          // El mensaje interno ya fue guardado; WhatsApp se envía aparte.
-          const recipientHasAwayChatOpen = isRecipientAwayWithChatOpen(
-            receiverPhone,
-            senderPhone,
-          );
-
-          if (
-            receiverPhone !== senderPhone
-            && (
-            (msgType === "text" && msgText)
-            || (msgType === "audio" && msgAudio)
-            || (msgType === "file" && msgFiles?.length)
-            )
-            && !recipientHasAwayChatOpen
-          ) {
+          if (shouldDeliverToWhatsApp && deliveryStatus === "pending") {
             try {
-              await sendUserWhatsAppMessage(socket.user.id, receiverPhone, {
-                type: msgType,
-                text: msgText,
-                audio: msgAudio,
-                files: msgFiles,
-              }, socket.phone);
-              socket.emit("whatsapp_message_sent", {
+              await enqueuePendingWhatsAppMessages(socket.user.id, io);
+            } catch (error) {
+              console.error(
+                `No se pudo procesar la cola WhatsApp (${socket.user.id}):`,
+                error.message,
+              );
+              socket.emit("whatsapp_delivery_status", {
                 messageId: result.insertId,
                 receiverPhone,
-              });
-            } catch (error) {
-              socket.emit("whatsapp_message_error", {
-                messageId: result.insertId,
-                error: error.message,
+                status: "pending",
+                error: "No se pudo consultar el envío pendiente; se reintentará al reconectar WhatsApp.",
               });
             }
           } else if (recipientHasAwayChatOpen) {
@@ -268,6 +386,28 @@ export function registerSocketEvents(io) {
               `📱 WhatsApp omitido: ${receiverPhone} está ausente con el chat de ${senderPhone} abierto`,
             );
           }
+
+          const [updatedDeliveryRows] = await pool.execute(
+            `SELECT whatsapp_delivery_status, whatsapp_delivery_error, whatsapp_message_id
+             FROM Messages WHERE id = ?`,
+            [result.insertId],
+          );
+          const updatedDelivery = updatedDeliveryRows[0];
+          message = {
+            ...message,
+            whatsappDeliveryStatus:
+              updatedDelivery?.whatsapp_delivery_status || message.whatsappDeliveryStatus,
+            whatsappDeliveryError:
+              updatedDelivery?.whatsapp_delivery_error || null,
+            whatsappMessageId: updatedDelivery?.whatsapp_message_id || null,
+          };
+
+          // Emitir después de asociar el ID de WhatsApp permite deduplicar el eco
+          // que la sesión del destinatario sincroniza en paralelo.
+          if (receiverPhone !== senderPhone) {
+            io.to(receiverPhone).emit("receive_message", message);
+          }
+          socket.emit("message_sent", message);
 
           const label =
             msgType === "audio"
@@ -322,7 +462,7 @@ export function registerSocketEvents(io) {
               OR (sender_phone = ? AND receiver_phone = ?)
            )
              AND (text <> '' OR type <> 'text')
-           ORDER BY created_at DESC
+           ORDER BY created_at DESC, id DESC
            LIMIT ${safeLimit} OFFSET ${safeOffset}`,
             [senderPhone, receiverPhone, receiverPhone, senderPhone],
           );
@@ -371,6 +511,9 @@ export function registerSocketEvents(io) {
               videos,
               files,
               isRead: element.is_read === 1,
+              whatsappMessageId: element.whatsapp_message_id ?? null,
+              whatsappDeliveryStatus: element.whatsapp_delivery_status ?? "not_required",
+              whatsappDeliveryError: element.whatsapp_delivery_error ?? null,
               editedAt: element.edited_at ? new Date(element.edited_at).toISOString() : null,
               replyToId: element.reply_to_id ?? null,
               time: new Date(element.created_at).toLocaleTimeString("es-CO", {
@@ -715,7 +858,7 @@ export function registerSocketEvents(io) {
           const [rows] = await pool.query(
             `SELECT * FROM GroupMessages
            WHERE group_id = ?
-           ORDER BY created_at DESC
+           ORDER BY created_at DESC, id DESC
            LIMIT ${safeLimit} OFFSET ${safeOffset}`,
             [groupId],
           );

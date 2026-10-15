@@ -1,4 +1,5 @@
 import { Router } from "express";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import bcrypt from "bcrypt";
 import rateLimit from "express-rate-limit";
 import pool from "../libs/db.js";
@@ -9,32 +10,89 @@ import {
   generateAdminToken,
   checkAdminToken,
 } from "../libs/jwt.js";
+import { createAuthRateLimitHandler } from "../libs/authRateLimit.js";
 import {
   getQR,
   getConnectionStatus,
   logoutWhatsApp,
   getQueueStatus,
+  getPairingCode,
+  requestCentralPairingCode,
+  forceCentralConnect,
 } from "../libs/whatsapp.js";
 import {
   ensureUserWhatsApp,
   getUserWhatsAppStatus,
+  requestUserWhatsAppPairingCode,
   logoutUserWhatsApp,
   sendUserWhatsAppMessage,
   normalizePhoneNumber,
   PHONE_MISMATCH_CODE,
   USER_IDENTITY_MISMATCH_CODE,
 } from "../libs/userWhatsAppManager.js";
+import { markMessagesAsReadFromSwitchear } from "../libs/whatsappSync.js";
+import {
+  deletePushToken,
+  isFirebasePushConfigured,
+  savePushToken,
+} from "../libs/pushNotifications.js";
 
 const router = Router();
 const svc = new WhatsAppService();
+const supportLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 5,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    message: "Se recibieron muchas solicitudes. Intenta de nuevo más tarde.",
+  },
+});
+const supportMessageLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 100,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    message: "Se recibieron muchas solicitudes. Intenta de nuevo más tarde.",
+  },
+});
+
+const hashSupportToken = (token) =>
+  createHash("sha256").update(token).digest("hex");
+
+const validateSupportMessage = (message) =>
+  typeof message === "string" && message.trim().length > 0 && message.trim().length <= 2000;
+
+async function getPublicSupportTicket(ticketId, token) {
+  if (!/^\d+$/.test(String(ticketId)) || typeof token !== "string" || token.length < 32) {
+    return null;
+  }
+  const [tickets] = await pool.execute(
+    "SELECT id, status, access_token_hash FROM SupportTickets WHERE id = ?",
+    [ticketId],
+  );
+  if (!tickets.length) return null;
+  const suppliedHash = Buffer.from(hashSupportToken(token), "hex");
+  const storedHash = Buffer.from(tickets[0].access_token_hash, "hex");
+  if (
+    suppliedHash.length !== storedHash.length ||
+    !timingSafeEqual(suppliedHash, storedHash)
+  ) {
+    return null;
+  }
+  return tickets[0];
+}
 
 // Admin JWTs are valid for administration routes but never identify a
 // personal WhatsApp session. Keep userId and phone bound to the same JWT.
 const checkPersonalUserToken = (req, res, next) => {
   if (
-    req.user?.role === "admin"
-    || req.user?.id == null
-    || !normalizePhoneNumber(req.user?.phone)
+    req.user?.role === "admin" ||
+    req.user?.id == null ||
+    !normalizePhoneNumber(req.user?.phone)
   ) {
     return res.status(403).json({
       success: false,
@@ -44,17 +102,71 @@ const checkPersonalUserToken = (req, res, next) => {
   next();
 };
 
-// Rate limiter estricto para autenticación: 15 requests por 15 minutos por IP
-const authLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
+/**
+ * Guarda el método de autenticación de WhatsApp elegido por el usuario.
+ * Persiste en BD para que, al recargar o reiniciar, se regenere SIEMPRE
+ * el mismo método (código o QR) y nunca se mezclen.
+ * @param {string|number} userId - ID del usuario
+ * @param {"code"|"qr"} mode - Método elegido
+ */
+async function saveWhatsAppAuthMode(userId, mode) {
+  if (mode !== "code" && mode !== "qr") return;
+  try {
+    await pool.execute("UPDATE Users SET whatsapp_auth_mode = ? WHERE id = ?", [
+      mode,
+      userId,
+    ]);
+  } catch (err) {
+    // La columna puede no existir todavía (migración pendiente)
+    console.log(`ℹ️ No se pudo guardar whatsapp_auth_mode: ${err.message}`);
+  }
+}
+
+// Rate limiter estricto para autenticación: 15 requests por 15 minutos por IP.
+// send-otp y verify-otp usan instancias separadas para que un bloqueo en un
+// canal no impida usar el otro (buckets independientes por ruta).
+// Contabiliza solo lo que representa intención real del usuario:
+//   - < 400  → petición correcta
+//   - 429    → reintento sobre un límite ya alcanzado (no debe quedar libre)
+//   - 4xx/5xx de fallo interno (400, 500, 503…) → no consume el cupo
+const authLimiterWindowMs = 15 * 60 * 1000;
+const authLimiterMessage = {
+  success: false,
+  message: "Demasiados intentos de autenticación. Intenta de nuevo más tarde.",
+};
+
+const authLimiterOptions = {
+  windowMs: authLimiterWindowMs,
   max: 15,
-  message: {
-    success: false,
-    message:
-      "Demasiados intentos de autenticación. Intenta de nuevo más tarde.",
-  },
+  message: authLimiterMessage,
   standardHeaders: true,
   legacyHeaders: false,
+  handler: createAuthRateLimitHandler(authLimiterWindowMs, authLimiterMessage),
+  requestWasSuccessful: (req, res) =>
+    res.statusCode < 400 || res.statusCode === 429,
+};
+
+const sendOtpLimiter = rateLimit({ ...authLimiterOptions });
+const verifyOtpLimiter = rateLimit({ ...authLimiterOptions });
+const appLockLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    message: "Demasiados intentos de desbloqueo. Intenta de nuevo más tarde.",
+  },
+});
+const appLockStatusLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 120,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    message: "Demasiadas consultas de seguridad. Intenta de nuevo más tarde.",
+  },
 });
 
 // ── Rutas públicas ──────────────────────────────────────────────
@@ -69,6 +181,9 @@ router.get("/health", async (req, res) => {
     timestamp: new Date().toISOString(),
     uptime: process.uptime(),
     services: {},
+  };
+  health.services.pushNotifications = {
+    status: isFirebasePushConfigured() ? "configured" : "not_configured",
   };
 
   // Check MySQL
@@ -91,6 +206,149 @@ router.get("/health", async (req, res) => {
 
   const statusCode = health.status === "ok" ? 200 : 503;
   res.status(statusCode).json(health);
+});
+
+router.post("/support/tickets", supportLimiter, async (req, res) => {
+  const { phone, message } = req.body;
+  if (
+    typeof phone !== "string" ||
+    !/^\+[1-9]\d{6,14}$/.test(phone) ||
+    !validateSupportMessage(message)
+  ) {
+    return res.status(400).json({
+      success: false,
+      message: "Ingresa un teléfono válido y un mensaje de hasta 2000 caracteres.",
+    });
+  }
+
+  let connection;
+  try {
+    const [users] = await pool.execute(
+      "SELECT account_status FROM Users WHERE phone = ?",
+      [phone],
+    );
+    if (users.length === 0 || users[0].account_status !== "blocked") {
+      return res.status(403).json({
+        success: false,
+        message: "El soporte desde este formulario está disponible para cuentas bloqueadas.",
+      });
+    }
+
+    const accessToken = randomBytes(32).toString("hex");
+    connection = await pool.getConnection();
+    await connection.beginTransaction();
+    const [ticketResult] = await connection.execute(
+      "INSERT INTO SupportTickets (user_phone, access_token_hash) VALUES (?, ?)",
+      [phone, hashSupportToken(accessToken)],
+    );
+    await connection.execute(
+      "INSERT INTO SupportMessages (ticket_id, sender, body) VALUES (?, 'user', ?)",
+      [ticketResult.insertId, message.trim()],
+    );
+    await connection.commit();
+    return res.status(201).json({
+      success: true,
+      ticketId: String(ticketResult.insertId),
+      accessToken,
+      status: "open",
+    });
+  } catch (error) {
+    if (connection) {
+      try {
+        await connection.rollback();
+      } catch (rollbackError) {
+        console.error("No se pudo revertir la creación del ticket:", rollbackError);
+      }
+    }
+    console.error("No se pudo crear el ticket de soporte:", error);
+    return res.status(500).json({
+      success: false,
+      message: "No se pudo crear la solicitud de soporte.",
+    });
+  } finally {
+    connection?.release();
+  }
+});
+
+router.get("/support/tickets/:id/messages", supportMessageLimiter, async (req, res) => {
+  try {
+    const ticket = await getPublicSupportTicket(
+      req.params.id,
+      req.headers["x-support-token"],
+    );
+    if (!ticket) {
+      return res.status(404).json({
+        success: false,
+        message: "No se encontró la conversación de soporte.",
+      });
+    }
+    const [messages] = await pool.execute(
+      `SELECT id, sender, body, created_at
+       FROM SupportMessages
+       WHERE ticket_id = ?
+       ORDER BY created_at ASC, id ASC`,
+      [ticket.id],
+    );
+    await pool.execute(
+      `UPDATE SupportTickets
+       SET user_read_message_id = GREATEST(
+         user_read_message_id,
+         COALESCE((SELECT MAX(id) FROM SupportMessages WHERE ticket_id = ? AND sender = 'admin'), 0)
+       )
+       WHERE id = ?`,
+      [ticket.id, ticket.id],
+    );
+    return res.json({ success: true, status: ticket.status, messages, unreadCount: 0 });
+  } catch (error) {
+    console.error("No se pudo cargar la conversación de soporte:", error);
+    return res.status(500).json({
+      success: false,
+      message: "No se pudo cargar la conversación de soporte.",
+    });
+  }
+});
+
+router.post("/support/tickets/:id/messages", supportMessageLimiter, async (req, res) => {
+  const { message } = req.body;
+  if (!validateSupportMessage(message)) {
+    return res.status(400).json({
+      success: false,
+      message: "Escribe un mensaje de hasta 2000 caracteres.",
+    });
+  }
+  try {
+    const ticket = await getPublicSupportTicket(
+      req.params.id,
+      req.headers["x-support-token"],
+    );
+    if (!ticket) {
+      return res.status(404).json({
+        success: false,
+        message: "No se encontró la conversación de soporte.",
+      });
+    }
+    if (ticket.status === "closed") {
+      return res.status(409).json({
+        success: false,
+        message: "Esta conversación fue cerrada por soporte.",
+      });
+    }
+    await pool.execute(
+      "INSERT INTO SupportMessages (ticket_id, sender, body) VALUES (?, 'user', ?)",
+      [ticket.id, message.trim()],
+    );
+    await pool.execute(
+      "UPDATE SupportTickets SET updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+      [ticket.id],
+    );
+    return res.status(201).json({ success: true });
+  } catch (error) {
+    console.error("No se pudo enviar el mensaje a soporte:", error);
+    return res.status(500).json({
+      success: false,
+      message: "No se pudo enviar el mensaje.",
+    });
+  }
 });
 
 router.post("/admin/login", async (req, res) => {
@@ -127,11 +385,282 @@ router.post("/admin/login", async (req, res) => {
   }
 });
 
+router.get("/admin/dashboard-summary", checkAdminToken, async (req, res) => {
+  try {
+    const [[users]] = await pool.execute(
+      "SELECT COUNT(*) AS total, SUM(account_status = 'active') AS active FROM Users",
+    );
+    const [[messages]] = await pool.execute(
+      "SELECT COUNT(*) AS total FROM Messages",
+    );
+    return res.json({
+      success: true,
+      users: {
+        total: Number(users.total || 0),
+        active: Number(users.active || 0),
+      },
+      messages: { total: Number(messages.total || 0) },
+      server: { uptime: process.uptime() },
+    });
+  } catch (error) {
+    console.error("No se pudo cargar el resumen administrativo:", error);
+    return res.status(500).json({
+      success: false,
+      message: "No se pudo cargar el resumen del sistema.",
+    });
+  }
+});
+
+router.get("/admin/users", checkAdminToken, async (req, res) => {
+  try {
+    const [users] = await pool.execute(
+      `SELECT id, phone, name, account_status, created_at, last_seen
+       FROM Users
+       ORDER BY created_at DESC`,
+    );
+    return res.json({ success: true, users });
+  } catch (error) {
+    console.error("No se pudo cargar la lista de usuarios:", error);
+    return res.status(500).json({
+      success: false,
+      message: "No se pudo cargar la lista de usuarios.",
+    });
+  }
+});
+
+router.patch("/admin/users/:id/status", checkAdminToken, async (req, res) => {
+  const userId = Number(req.params.id);
+  const { status } = req.body;
+  if (!Number.isSafeInteger(userId) || userId < 1) {
+    return res.status(400).json({ success: false, message: "ID inválido." });
+  }
+  if (!["active", "blocked"].includes(status)) {
+    return res.status(400).json({
+      success: false,
+      message: "El estado debe ser activo o bloqueado.",
+    });
+  }
+
+  try {
+    const [result] = await pool.execute(
+      "UPDATE Users SET account_status = ? WHERE id = ?",
+      [status, userId],
+    );
+    if (result.affectedRows === 0) {
+      return res.status(404).json({
+        success: false,
+        message: "No se encontró el usuario.",
+      });
+    }
+    return res.json({ success: true, status });
+  } catch (error) {
+    console.error("No se pudo actualizar el estado del usuario:", error);
+    return res.status(500).json({
+      success: false,
+      message: "No se pudo actualizar el estado del usuario.",
+    });
+  }
+});
+
+router.put("/admin/password", checkAdminToken, async (req, res) => {
+  const { currentPassword, newPassword } = req.body;
+  if (
+    typeof currentPassword !== "string" ||
+    typeof newPassword !== "string" ||
+    newPassword.length < 10 ||
+    Buffer.byteLength(newPassword, "utf8") > 72
+  ) {
+    return res.status(400).json({
+      success: false,
+      message: "La nueva contraseña debe tener entre 10 y 72 bytes.",
+    });
+  }
+
+  try {
+    const [admins] = await pool.execute(
+      "SELECT password FROM Admins WHERE id = ? AND username = ?",
+      [req.admin.id, req.admin.username],
+    );
+    if (
+      admins.length === 0 ||
+      !(await bcrypt.compare(currentPassword, admins[0].password))
+    ) {
+      return res.status(401).json({
+        success: false,
+        message: "La contraseña actual no es correcta.",
+      });
+    }
+
+    const passwordHash = await bcrypt.hash(newPassword, 10);
+    await pool.execute("UPDATE Admins SET password = ? WHERE id = ?", [
+      passwordHash,
+      req.admin.id,
+    ]);
+    return res.json({ success: true });
+  } catch (error) {
+    console.error("No se pudo cambiar la contraseña administrativa:", error);
+    return res.status(500).json({
+      success: false,
+      message: "No se pudo cambiar la contraseña.",
+    });
+  }
+});
+
+router.get("/admin/support/tickets", checkAdminToken, async (req, res) => {
+  try {
+    const [tickets] = await pool.execute(
+      `SELECT t.id, t.user_phone, t.status, t.created_at, t.updated_at,
+         (SELECT body FROM SupportMessages WHERE ticket_id = t.id ORDER BY id DESC LIMIT 1) AS last_message,
+         (SELECT sender FROM SupportMessages WHERE ticket_id = t.id ORDER BY id DESC LIMIT 1) AS last_sender,
+         (SELECT COUNT(*) FROM SupportMessages
+          WHERE ticket_id = t.id AND sender = 'user' AND id > t.admin_read_message_id) AS unread_count
+       FROM SupportTickets t
+       ORDER BY (t.status = 'open') DESC, t.updated_at DESC
+       LIMIT 100`,
+    );
+    return res.json({ success: true, tickets });
+  } catch (error) {
+    console.error("No se pudieron cargar los tickets de soporte:", error);
+    return res.status(500).json({
+      success: false,
+      message: "No se pudieron cargar las conversaciones de soporte.",
+    });
+  }
+});
+
+router.get("/admin/support/tickets/:id/messages", checkAdminToken, async (req, res) => {
+  const ticketId = Number(req.params.id);
+  if (!Number.isSafeInteger(ticketId) || ticketId < 1) {
+    return res.status(400).json({ success: false, message: "ID inválido." });
+  }
+  try {
+    const [tickets] = await pool.execute(
+      "SELECT id, user_phone, status FROM SupportTickets WHERE id = ?",
+      [ticketId],
+    );
+    if (!tickets.length) {
+      return res.status(404).json({
+        success: false,
+        message: "No se encontró la conversación.",
+      });
+    }
+    const [messages] = await pool.execute(
+      `SELECT id, sender, body, created_at
+       FROM SupportMessages
+       WHERE ticket_id = ?
+       ORDER BY created_at ASC, id ASC`,
+      [ticketId],
+    );
+    await pool.execute(
+      `UPDATE SupportTickets
+       SET admin_read_message_id = GREATEST(
+         admin_read_message_id,
+         COALESCE((SELECT MAX(id) FROM SupportMessages WHERE ticket_id = ? AND sender = 'user'), 0)
+       )
+       WHERE id = ?`,
+      [ticketId, ticketId],
+    );
+    return res.json({
+      success: true,
+      ticket: tickets[0],
+      messages,
+    });
+  } catch (error) {
+    console.error("No se pudo abrir el ticket de soporte:", error);
+    return res.status(500).json({
+      success: false,
+      message: "No se pudo abrir la conversación.",
+    });
+  }
+});
+
+router.post("/admin/support/tickets/:id/messages", checkAdminToken, async (req, res) => {
+  const ticketId = Number(req.params.id);
+  const { message } = req.body;
+  if (!Number.isSafeInteger(ticketId) || ticketId < 1) {
+    return res.status(400).json({ success: false, message: "ID inválido." });
+  }
+  if (!validateSupportMessage(message)) {
+    return res.status(400).json({
+      success: false,
+      message: "Escribe un mensaje de hasta 2000 caracteres.",
+    });
+  }
+  try {
+    const [tickets] = await pool.execute(
+      "SELECT status FROM SupportTickets WHERE id = ?",
+      [ticketId],
+    );
+    if (!tickets.length) {
+      return res.status(404).json({
+        success: false,
+        message: "No se encontró la conversación.",
+      });
+    }
+    if (tickets[0].status === "closed") {
+      return res.status(409).json({
+        success: false,
+        message: "Reabre la conversación para responder.",
+      });
+    }
+    await pool.execute(
+      "INSERT INTO SupportMessages (ticket_id, sender, body) VALUES (?, 'admin', ?)",
+      [ticketId, message.trim()],
+    );
+    await pool.execute(
+      "UPDATE SupportTickets SET updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+      [ticketId],
+    );
+    return res.status(201).json({ success: true });
+  } catch (error) {
+    console.error("No se pudo responder al ticket de soporte:", error);
+    return res.status(500).json({
+      success: false,
+      message: "No se pudo enviar la respuesta.",
+    });
+  }
+});
+
+router.patch("/admin/support/tickets/:id/status", checkAdminToken, async (req, res) => {
+  const ticketId = Number(req.params.id);
+  const { status } = req.body;
+  if (!Number.isSafeInteger(ticketId) || ticketId < 1) {
+    return res.status(400).json({ success: false, message: "ID inválido." });
+  }
+  if (!["open", "closed"].includes(status)) {
+    return res.status(400).json({
+      success: false,
+      message: "El estado debe ser abierto o cerrado.",
+    });
+  }
+  try {
+    const [result] = await pool.execute(
+      "UPDATE SupportTickets SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+      [status, ticketId],
+    );
+    if (!result.affectedRows) {
+      return res.status(404).json({
+        success: false,
+        message: "No se encontró la conversación.",
+      });
+    }
+    return res.json({ success: true, status });
+  } catch (error) {
+    console.error("No se pudo actualizar el ticket de soporte:", error);
+    return res.status(500).json({
+      success: false,
+      message: "No se pudo actualizar el estado de la conversación.",
+    });
+  }
+});
+
 // Envía el OTP al número
-router.post("/send-otp", authLimiter, (req, res) => svc.sendOTP(req, res));
+router.post("/send-otp", sendOtpLimiter, (req, res) => svc.sendOTP(req, res));
 
 // Verifica el OTP y devuelve el JWT
-router.post("/verify-otp", authLimiter, (req, res) => svc.verifyOTP(req, res));
+router.post("/verify-otp", verifyOtpLimiter, (req, res) =>
+  svc.verifyOTP(req, res),
+);
 
 // Transcripción de audio (Preprocesamiento ffmpeg + Whisper word-timestamps + LLM refinement)
 router.post("/transcribe", checkToken, async (req, res) => {
@@ -146,9 +675,12 @@ router.post("/transcribe", checkToken, async (req, res) => {
     return res.json(result);
   } catch (err) {
     console.error("Error en endpoint /api/transcribe:", err);
-    return res
-      .status(500)
-      .json({ success: false, error: "Error al procesar la transcripción" });
+    // Devolvemos el mensaje real: son errores de validación/cola/tiempo máximo
+    // pensados para el usuario (sin ellos el frontend solo ve un 500 genérico).
+    return res.status(500).json({
+      success: false,
+      error: err?.message || "Error al procesar la transcripción",
+    });
   }
 });
 
@@ -165,6 +697,182 @@ router.get("/me", checkToken, async (req, res) => {
     res.json({ success: true, user: req.user });
   } catch (error) {
     res.json({ success: true, user: req.user });
+  }
+});
+
+router.get("/app-lock/status", checkToken, async (req, res) => {
+  try {
+    const [rows] = await pool.execute(
+      `SELECT u.phone, (s.user_id IS NOT NULL) AS enabled
+       FROM Users u
+       LEFT JOIN UserAppSecurity s ON s.user_id = u.id
+       WHERE u.id = ?`,
+      [req.user.id],
+    );
+    if (rows.length === 0) {
+      return res
+        .status(404)
+        .json({ success: false, error: "Usuario no encontrado." });
+    }
+    return res.json({
+      success: true,
+      phone: rows[0].phone,
+      enabled: Boolean(rows[0].enabled),
+    });
+  } catch (error) {
+    console.error("No se pudo consultar el bloqueo local:", error);
+    return res.status(500).json({
+      success: false,
+      error: "No se pudo consultar la configuración de seguridad.",
+    });
+  }
+});
+
+router.get(
+  "/app-lock/status/:phone",
+  appLockStatusLimiter,
+  async (req, res) => {
+    try {
+      const [rows] = await pool.execute(
+        `SELECT (s.user_id IS NOT NULL) AS enabled
+       FROM Users u
+       LEFT JOIN UserAppSecurity s ON s.user_id = u.id
+       WHERE u.phone = ?`,
+        [req.params.phone],
+      );
+      return res.json({
+        success: true,
+        enabled: rows.length > 0 && Boolean(rows[0].enabled),
+      });
+    } catch (error) {
+      console.error("No se pudo consultar el bloqueo local:", error);
+      return res.status(500).json({
+        success: false,
+        error: "No se pudo consultar la configuración de seguridad.",
+      });
+    }
+  },
+);
+
+router.post("/app-lock/unlock", appLockLimiter, async (req, res) => {
+  try {
+    const { phone, password } = req.body;
+    if (typeof phone !== "string" || typeof password !== "string") {
+      return res.status(400).json({
+        success: false,
+        error: "Ingresa la contraseña para desbloquear.",
+      });
+    }
+
+    const [rows] = await pool.execute(
+      `SELECT s.password_hash
+       FROM Users u
+       INNER JOIN UserAppSecurity s ON s.user_id = u.id
+       WHERE u.phone = ?`,
+      [phone],
+    );
+    if (
+      rows.length === 0 ||
+      !(await bcrypt.compare(password, rows[0].password_hash))
+    ) {
+      return res.status(401).json({
+        success: false,
+        error: "La contraseña no es correcta.",
+      });
+    }
+    return res.json({ success: true });
+  } catch (error) {
+    console.error("No se pudo validar la contraseña local:", error);
+    return res.status(500).json({
+      success: false,
+      error: "No se pudo comprobar la contraseña.",
+    });
+  }
+});
+
+router.put("/app-lock", checkToken, async (req, res) => {
+  try {
+    const { password, currentPassword } = req.body;
+    if (
+      typeof password !== "string" ||
+      password.length < 4 ||
+      Buffer.byteLength(password, "utf8") > 72
+    ) {
+      return res.status(400).json({
+        success: false,
+        error:
+          "La contraseña debe tener al menos 4 caracteres y no superar 72 bytes.",
+      });
+    }
+
+    const [existing] = await pool.execute(
+      "SELECT password_hash FROM UserAppSecurity WHERE user_id = ?",
+      [req.user.id],
+    );
+    if (existing.length > 0) {
+      if (
+        typeof currentPassword !== "string" ||
+        !(await bcrypt.compare(currentPassword, existing[0].password_hash))
+      ) {
+        return res.status(403).json({
+          success: false,
+          error: "La contraseña actual no es correcta.",
+        });
+      }
+    } else if (
+      typeof currentPassword === "string" &&
+      currentPassword.length > 0
+    ) {
+      return res.status(403).json({
+        success: false,
+        error: "No existe una contraseña de bloqueo para esta cuenta.",
+      });
+    }
+
+    const passwordHash = await bcrypt.hash(password, 12);
+    await pool.execute(
+      `INSERT INTO UserAppSecurity (user_id, password_hash)
+       VALUES (?, ?)
+       ON DUPLICATE KEY UPDATE password_hash = VALUES(password_hash)`,
+      [req.user.id, passwordHash],
+    );
+    return res.json({ success: true });
+  } catch (error) {
+    console.error("No se pudo guardar la contraseña local:", error);
+    return res.status(500).json({
+      success: false,
+      error: "No se pudo guardar la contraseña de seguridad.",
+    });
+  }
+});
+
+router.delete("/app-lock", checkToken, async (req, res) => {
+  try {
+    const { currentPassword } = req.body;
+    const [rows] = await pool.execute(
+      "SELECT password_hash FROM UserAppSecurity WHERE user_id = ?",
+      [req.user.id],
+    );
+    if (
+      rows.length === 0 ||
+      typeof currentPassword !== "string" ||
+      !(await bcrypt.compare(currentPassword, rows[0].password_hash))
+    ) {
+      return res.status(403).json({
+        success: false,
+        error: "La contraseña actual no es correcta.",
+      });
+    }
+    await pool.execute("DELETE FROM UserAppSecurity WHERE user_id = ?", [
+      req.user.id,
+    ]);
+    return res.json({ success: true });
+  } catch (error) {
+    console.error("No se pudo desactivar la contraseña local:", error);
+    return res.status(500).json({
+      success: false,
+      error: "No se pudo desactivar la protección.",
+    });
   }
 });
 
@@ -197,6 +905,74 @@ router.get("/notification-settings", checkToken, (req, res) =>
 );
 router.post("/notification-settings", checkToken, (req, res) =>
   svc.saveNotificationSettings(req, res),
+);
+
+router.post(
+  "/me/push-tokens",
+  checkToken,
+  checkPersonalUserToken,
+  async (req, res) => {
+    const {
+      token,
+      platform = "android",
+      notificationStyleVersion = 1,
+    } = req.body || {};
+    if (
+      typeof token !== "string" ||
+      token.length < 20 ||
+      token.length > 4096 ||
+      !["android", "ios"].includes(platform) ||
+      ![1, 2].includes(notificationStyleVersion) ||
+      (notificationStyleVersion === 2 && platform !== "android")
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Token de notificaciones o plataforma no válidos.",
+      });
+    }
+
+    try {
+      await savePushToken({
+        userId: req.user.id,
+        token,
+        platform,
+        notificationStyleVersion,
+      });
+      return res.json({ success: true });
+    } catch (error) {
+      console.error("No se pudo registrar token de notificaciones:", error);
+      return res.status(500).json({
+        success: false,
+        message: "No se pudo registrar este dispositivo para notificaciones.",
+      });
+    }
+  },
+);
+
+router.delete(
+  "/me/push-tokens",
+  checkToken,
+  checkPersonalUserToken,
+  async (req, res) => {
+    const { token } = req.body || {};
+    if (typeof token !== "string" || token.length < 20 || token.length > 4096) {
+      return res.status(400).json({
+        success: false,
+        message: "Token de notificaciones no válido.",
+      });
+    }
+
+    try {
+      await deletePushToken({ userId: req.user.id, token });
+      return res.json({ success: true });
+    } catch (error) {
+      console.error("No se pudo retirar token de notificaciones:", error);
+      return res.status(500).json({
+        success: false,
+        message: "No se pudo retirar este dispositivo de las notificaciones.",
+      });
+    }
+  },
 );
 
 // Búsqueda en mensajes
@@ -309,7 +1085,9 @@ router.post("/groups", checkToken, async (req, res) => {
       ? description.trim().substring(0, 500)
       : null;
     const validWorkspaces = ["personal", "work", "family"];
-    const groupWorkspace = validWorkspaces.includes(workspace) ? workspace : "personal";
+    const groupWorkspace = validWorkspaces.includes(workspace)
+      ? workspace
+      : "personal";
 
     const [result] = await pool.execute(
       "INSERT INTO `Groups` (name, description, avatar, workspace, created_by) VALUES (?, ?, ?, ?, ?)",
@@ -903,33 +1681,85 @@ router.get(
 );
 
 // ── Rutas de administración (WhatsApp) ──────────────────────────
-// Obtiene el estado de la conexión y el QR (solo admin)
+// Obtiene el estado de la conexión, QR y código de vinculación (solo admin)
 router.get("/whatsapp-qr", checkAdminToken, async (req, res) => {
   const qr = getQR();
   const status = getConnectionStatus();
+  const pCode = getPairingCode();
+
+  const base = {
+    connected: status === "connected",
+    status,
+    pairingCode: pCode || null,
+  };
+
+  if (status === "waiting_pairing_code" && pCode) {
+    return res.status(200).json({ ...base, qr: null });
+  }
 
   if (!qr) {
-    return res.status(200).json({
-      connected: status === "connected",
-      status,
-      qr: null,
-    });
+    return res.status(200).json({ ...base, qr: null });
   }
 
   try {
     const { toDataURL } = await import("qrcode");
     const qrSvg = await toDataURL(qr, { width: 300 });
+    res.status(200).json({ ...base, connected: false, qr: qrSvg });
+  } catch (err) {
+    res
+      .status(500)
+      .json({ ...base, connected: false, error: "Error generando QR" });
+  }
+});
 
-    res.status(200).json({
-      connected: false,
-      status,
+// Genera un código de vinculación para la sesión central (solo admin)
+router.post("/whatsapp-pairing-code", checkAdminToken, async (req, res) => {
+  try {
+    const { phone } = req.body;
+    if (!phone) {
+      return res.status(400).json({
+        success: false,
+        error: "El teléfono es requerido (ej: +573001234567).",
+      });
+    }
+    const code = await requestCentralPairingCode(phone);
+    return res.status(200).json({
+      success: true,
+      status: "waiting_pairing_code",
+      pairingCode: code,
+    });
+  } catch (error) {
+    console.error("Error generando código central:", error);
+    return res.status(503).json({
+      success: false,
+      error: error.message || "No se pudo generar el código de vinculación.",
+    });
+  }
+});
+
+// Fuerza la reconexión de la sesión central / regenera QR (solo admin)
+router.post("/whatsapp-connect", checkAdminToken, async (req, res) => {
+  try {
+    const result = await forceCentralConnect();
+    let qrSvg = null;
+    if (result.qr) {
+      try {
+        const { toDataURL } = await import("qrcode");
+        qrSvg = await toDataURL(result.qr, { width: 300 });
+      } catch {
+        /* qr no convertido */
+      }
+    }
+    return res.status(200).json({
+      success: true,
+      status: result.status,
       qr: qrSvg,
     });
-  } catch (err) {
-    res.status(500).json({
-      connected: false,
-      status,
-      error: "Error generando QR",
+  } catch (error) {
+    console.error("Error forzando reconexión central:", error);
+    return res.status(503).json({
+      success: false,
+      error: error.message || "No se pudo iniciar la conexión.",
     });
   }
 });
@@ -957,47 +1787,327 @@ router.get("/whatsapp-queue", checkAdminToken, (req, res) => {
 });
 
 // ── WhatsApp personal del usuario autenticado ───────────────────
-router.get("/me/whatsapp/status", checkToken, checkPersonalUserToken, async (req, res) => {
-  try {
-    await ensureUserWhatsApp(req.user.id, req.user.phone);
-    const state = getUserWhatsAppStatus(req.user.id);
-    const qr = state.qr ? await (await import("qrcode")).toDataURL(state.qr, { width: 300 }) : null;
-    if (state.status === "phone_mismatch") {
-      return res.status(409).json({
-        success: false,
+router.get(
+  "/me/whatsapp/status",
+  checkToken,
+  checkPersonalUserToken,
+  async (req, res) => {
+    try {
+      // SOLO leer estado actual, NO iniciar nueva conexión
+      // La conexión automática se inicia en /me/whatsapp/auto-connect; este GET solo consulta el estado.
+      const state = getUserWhatsAppStatus(req.user.id);
+      const qr = state.qr
+        ? await (await import("qrcode")).toDataURL(state.qr, { width: 300 })
+        : null;
+
+      // Método de autenticación elegido previamente por el usuario
+      let authMode = null;
+      try {
+        const [rows] = await pool.execute(
+          "SELECT whatsapp_auth_mode FROM Users WHERE id = ? LIMIT 1",
+          [req.user.id],
+        );
+        authMode = rows[0]?.whatsapp_auth_mode || null;
+      } catch (dbError) {
+        console.log(
+          `ℹ️ No se pudo leer whatsapp_auth_mode: ${dbError.message}`,
+        );
+      }
+
+      if (state.status === "phone_mismatch") {
+        return res.status(409).json({
+          success: false,
+          status: state.status,
+          connected: false,
+          qr: null,
+          authMode,
+          error: state.error,
+          code: PHONE_MISMATCH_CODE,
+        });
+      }
+      res.json({
+        success: true,
+        connected: state.status === "connected",
         status: state.status,
-        connected: false,
-        qr: null,
-        error: state.error,
-        code: PHONE_MISMATCH_CODE,
+        qr,
+        pairingCode: state.pairingCode,
+        error: state.error || null,
+        pairingExpired: Boolean(state.pairingExpired),
+        authMode,
+        ownerPhone: state.ownerPhone,
+        reconnectAttempts: state.reconnectAttempts,
+        lastDisconnect: state.lastDisconnect,
+      });
+    } catch (error) {
+      if (error.code === USER_IDENTITY_MISMATCH_CODE) {
+        return res
+          .status(403)
+          .json({ success: false, error: error.message, code: error.code });
+      }
+      console.error("❌ GET /me/whatsapp/status falló:", {
+        userId: req.user?.id,
+        message: error.message,
+        stack: error.stack,
+      });
+      res.status(500).json({
+        success: false,
+        message: "No se pudo obtener estado de WhatsApp",
       });
     }
-    res.json({ success: true, connected: state.status === "connected", status: state.status, qr });
-  } catch (error) {
-    if (error.code === USER_IDENTITY_MISMATCH_CODE) {
-      return res.status(403).json({ success: false, error: error.message, code: error.code });
+  },
+);
+
+router.post(
+  "/me/whatsapp/auto-connect",
+  checkToken,
+  checkPersonalUserToken,
+  async (req, res) => {
+    try {
+      await ensureUserWhatsApp(req.user.id, req.user.phone);
+      const state = getUserWhatsAppStatus(req.user.id);
+      if (state.status === "phone_mismatch") {
+        return res.status(409).json({
+          success: false,
+          connected: false,
+          status: state.status,
+          error: state.error,
+          code: PHONE_MISMATCH_CODE,
+        });
+      }
+      return res.json({
+        success: true,
+        connected: state.status === "connected",
+        status: state.status,
+      });
+    } catch (error) {
+      if (error.code === USER_IDENTITY_MISMATCH_CODE) {
+        return res.status(403).json({
+          success: false,
+          error: error.message,
+          code: error.code,
+        });
+      }
+      console.error("❌ POST /me/whatsapp/auto-connect falló:", {
+        userId: req.user?.id,
+        phone: req.user?.phone,
+        message: error.message,
+        stack: error.stack,
+      });
+      return res.status(500).json({
+        success: false,
+        message: "No se pudo iniciar la conexión automática de WhatsApp.",
+      });
     }
-    res.status(500).json({ success: false, message: "No se pudo iniciar WhatsApp" });
+  },
+);
+
+// Inicia conexión con QR y guarda la preferencia del usuario
+router.post(
+  "/me/whatsapp/connect",
+  checkToken,
+  checkPersonalUserToken,
+  async (req, res) => {
+    try {
+      // Si había una sesión esperando código de vinculación, hay que tumbarla:
+      // ensureUserWhatsApp haría early-return y no cambiaría al modo QR.
+      const before = getUserWhatsAppStatus(req.user.id);
+      if (before.status === "waiting_pairing_code" || req.body?.force) {
+        await logoutUserWhatsApp(req.user.id);
+      }
+      await ensureUserWhatsApp(req.user.id, req.user.phone);
+      await saveWhatsAppAuthMode(req.user.id, "qr");
+      const state = getUserWhatsAppStatus(req.user.id);
+      const qr = state.qr
+        ? await (await import("qrcode")).toDataURL(state.qr, { width: 300 })
+        : null;
+      res.json({
+        success: true,
+        connected: state.status === "connected",
+        status: state.status,
+        qr,
+        pairingCode: state.pairingCode,
+        authMode: "qr",
+      });
+    } catch (error) {
+      if (error.code === USER_IDENTITY_MISMATCH_CODE) {
+        return res
+          .status(403)
+          .json({ success: false, error: error.message, code: error.code });
+      }
+      console.error("❌ POST /me/whatsapp/connect falló:", {
+        userId: req.user?.id,
+        phone: req.user?.phone,
+        force: req.body?.force,
+        message: error.message,
+        stack: error.stack,
+      });
+      res.status(500).json({
+        success: false,
+        message:
+          process.env.NODE_ENV === "production"
+            ? "No se pudo iniciar WhatsApp"
+            : `No se pudo iniciar WhatsApp: ${error.message}`,
+      });
+    }
+  },
+);
+
+router.post(
+  "/me/whatsapp/pairing-code",
+  checkToken,
+  checkPersonalUserToken,
+  async (req, res) => {
+    try {
+      const pairingCode = await requestUserWhatsAppPairingCode(
+        req.user.id,
+        req.user.phone,
+      );
+      await saveWhatsAppAuthMode(req.user.id, "code");
+      return res.json({
+        success: true,
+        status: "waiting_pairing_code",
+        pairingCode,
+        authMode: "code",
+      });
+    } catch (error) {
+      console.error(
+        "Error generando código de vinculación de WhatsApp:",
+        error,
+      );
+      return res.status(503).json({
+        success: false,
+        message:
+          error.message || "No se pudo generar el código de vinculación.",
+      });
+    }
+  },
+);
+
+router.post(
+  "/me/whatsapp/logout",
+  checkToken,
+  checkPersonalUserToken,
+  async (req, res) => {
+    try {
+      await logoutUserWhatsApp(req.user.id);
+      // Si el cliente lo pide, olvida también el método elegido (código/QR)
+      // para volver a mostrar la pantalla de dos botones.
+      if (req.body?.forgetMethod) {
+        try {
+          await pool.execute(
+            "UPDATE Users SET whatsapp_auth_mode = NULL WHERE id = ?",
+            [req.user.id],
+          );
+        } catch (dbError) {
+          console.log(
+            `ℹ️ No se pudo limpiar whatsapp_auth_mode: ${dbError.message}`,
+          );
+        }
+      }
+      res.json({ success: true, status: "disconnected" });
+    } catch (error) {
+      res
+        .status(500)
+        .json({ success: false, message: "No se pudo cerrar WhatsApp" });
+    }
+  },
+);
+
+router.post(
+  "/me/whatsapp/send",
+  checkToken,
+  checkPersonalUserToken,
+  async (req, res) => {
+    const { phone, text } = req.body;
+    if (!phone || !text?.trim())
+      return res
+        .status(400)
+        .json({ success: false, message: "phone y text son requeridos" });
+    try {
+      const result = await sendUserWhatsAppMessage(
+        req.user.id,
+        phone,
+        text.trim(),
+        req.user.phone,
+      );
+      res.json({ success: true, messageId: result.key?.id });
+    } catch (error) {
+      res.status(503).json({ success: false, message: error.message });
+    }
+  },
+);
+
+// ── Rutas de sincronización de mensajes ──────────────────────────
+// Marca mensajes como leídos (sincronización inversa: Switchear → WhatsApp)
+router.post("/messages/read", checkToken, async (req, res) => {
+  try {
+    const { senderPhone, messageIds } = req.body;
+    const userPhone = req.user.phone;
+
+    if (
+      !senderPhone ||
+      !messageIds ||
+      !Array.isArray(messageIds) ||
+      messageIds.length === 0
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "senderPhone y messageIds (array) son requeridos.",
+      });
+    }
+
+    const result = await markMessagesAsReadFromSwitchear(
+      senderPhone,
+      userPhone,
+      messageIds,
+    );
+
+    if (result.success) {
+      return res.status(200).json({
+        success: true,
+        message: `${result.markedCount} mensajes marcados como leídos.`,
+        markedCount: result.markedCount,
+      });
+    } else {
+      return res.status(500).json({
+        success: false,
+        message: "Error al marcar mensajes como leídos.",
+      });
+    }
+  } catch (error) {
+    console.error("markMessagesRead error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Error al marcar mensajes como leídos.",
+    });
   }
 });
 
-router.post("/me/whatsapp/logout", checkToken, checkPersonalUserToken, async (req, res) => {
+// Obtiene mensajes no leídos para un usuario
+router.get("/messages/unread", checkToken, async (req, res) => {
   try {
-    await logoutUserWhatsApp(req.user.id);
-    res.json({ success: true, status: "disconnected" });
-  } catch (error) {
-    res.status(500).json({ success: false, message: "No se pudo cerrar WhatsApp" });
-  }
-});
+    const userPhone = req.user.phone;
 
-router.post("/me/whatsapp/send", checkToken, checkPersonalUserToken, async (req, res) => {
-  const { phone, text } = req.body;
-  if (!phone || !text?.trim()) return res.status(400).json({ success: false, message: "phone y text son requeridos" });
-  try {
-    const result = await sendUserWhatsAppMessage(req.user.id, phone, text.trim(), req.user.phone);
-    res.json({ success: true, messageId: result.key?.id });
+    const [messages] = await pool.execute(
+      `SELECT m.*, u.name as sender_name
+       FROM Messages m
+       LEFT JOIN Users u ON m.sender_phone = u.phone
+       WHERE m.receiver_phone = ? AND m.is_read = 0
+       ORDER BY m.created_at ASC`,
+      [userPhone],
+    );
+
+    return res.status(200).json({
+      success: true,
+      messages,
+      count: messages.length,
+    });
   } catch (error) {
-    res.status(503).json({ success: false, message: error.message });
+    console.error("getUnreadMessages error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Error al obtener mensajes no leídos.",
+    });
   }
 });
 

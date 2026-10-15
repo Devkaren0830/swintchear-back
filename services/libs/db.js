@@ -31,6 +31,23 @@ const pool = mysql.createPool({
   waitForConnections: true,
   connectionLimit: 10,
   queueLimit: 0,
+  timezone: "Z",
+});
+
+pool.on("connection", (connection) => {
+  connection.query(
+    "SET SESSION time_zone = ?",
+    ["+00:00"],
+    (error) => {
+      if (error) {
+        console.error(
+          "❌ No se pudo configurar la conexión MySQL en UTC:",
+          error.message,
+        );
+        connection.destroy();
+      }
+    },
+  );
 });
 
 const tables = async () => {
@@ -50,17 +67,36 @@ const tables = async () => {
     last_seen TIMESTAMP NULL DEFAULT NULL`,
   );
 
-  // Asegurarnos de añadir la columna profile_pic en tablas existentes (ignora el error si ya existe)
+  // Contraseña de bloqueo de la app por cuenta (solo se guarda el hash bcrypt).
+  await db.peticion(
+    "CREATE_TABLE",
+    "UserAppSecurity",
+    `id INT AUTO_INCREMENT PRIMARY KEY,
+    user_id INT NOT NULL UNIQUE,
+    password_hash VARCHAR(255) NOT NULL,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    FOREIGN KEY (user_id) REFERENCES Users(id) ON DELETE CASCADE`,
+  );
+
+  // Migraciones tolerantes de Users (ignora el error si la columna ya existe)
+  const userMigrations = [
+    "ALTER TABLE Users ADD COLUMN profile_pic TEXT DEFAULT NULL;",
+    // Método de autenticación de WhatsApp elegido por el usuario: 'code' | 'qr'
+    "ALTER TABLE Users ADD COLUMN whatsapp_auth_mode ENUM('code','qr') DEFAULT NULL;",
+    // Corregir teléfonos existentes sin prefijo + (E.164 con 10-15 dígitos)
+    "UPDATE Users SET phone = CONCAT('+', phone) WHERE phone NOT LIKE '+%' AND phone REGEXP '^[0-9]{10,15}$';",
+  ];
   let conn;
-  try {
-    conn = await pool.getConnection();
-    await conn.query(
-      "ALTER TABLE Users ADD COLUMN profile_pic TEXT DEFAULT NULL;",
-    );
-  } catch (err) {
-    // Si la columna ya existe, MySQL arrojará un error que ignoramos de manera segura
-  } finally {
-    conn?.release();
+  for (const sql of userMigrations) {
+    conn = null;
+    try {
+      conn = await pool.getConnection();
+      await conn.query(sql);
+    } catch (err) {
+      // Si la columna ya existe, MySQL arrojará un error que ignoramos de manera segura
+    } finally {
+      conn?.release();
+    }
   }
 
   // Tabla de mensajes del chat
@@ -76,6 +112,10 @@ const tables = async () => {
     images JSON DEFAULT NULL,
     videos JSON DEFAULT NULL,
     client_message_id VARCHAR(100) DEFAULT NULL,
+    whatsapp_message_id VARCHAR(100) DEFAULT NULL,
+    whatsapp_delivery_status VARCHAR(20) NOT NULL DEFAULT 'not_required',
+    whatsapp_delivery_error TEXT DEFAULT NULL,
+    whatsapp_delivered_at TIMESTAMP NULL DEFAULT NULL,
     is_read TINYINT(1) DEFAULT 0,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     UNIQUE KEY unique_client_message (sender_phone, client_message_id)`,
@@ -100,6 +140,11 @@ const tables = async () => {
     "ALTER TABLE Messages ADD COLUMN files JSON DEFAULT NULL;",
     "ALTER TABLE Messages ADD COLUMN reply_to_id INT DEFAULT NULL;",
     "ALTER TABLE Messages ADD COLUMN client_message_id VARCHAR(100) DEFAULT NULL;",
+    "ALTER TABLE Messages ADD COLUMN whatsapp_message_id VARCHAR(100) DEFAULT NULL;",
+    "ALTER TABLE Messages ADD UNIQUE KEY unique_whatsapp_message (sender_phone, whatsapp_message_id);",
+    "ALTER TABLE Messages ADD COLUMN whatsapp_delivery_status VARCHAR(20) NOT NULL DEFAULT 'not_required';",
+    "ALTER TABLE Messages ADD COLUMN whatsapp_delivery_error TEXT DEFAULT NULL;",
+    "ALTER TABLE Messages ADD COLUMN whatsapp_delivered_at TIMESTAMP NULL DEFAULT NULL;",
     "ALTER TABLE Messages ADD UNIQUE KEY unique_client_message (sender_phone, client_message_id);",
   ];
   for (const sql of messageMigrations) {
@@ -107,12 +152,23 @@ const tables = async () => {
     try {
       conn = await pool.getConnection();
       await conn.query(sql);
-    } catch (err) {
-      /* columna ya existe */
+    } catch (error) {
+      if (
+        error.code !== "ER_DUP_FIELDNAME"
+        && error.code !== "ER_DUP_KEYNAME"
+      ) {
+        throw error;
+      }
     } finally {
       conn?.release();
     }
   }
+  await pool.execute(
+    `UPDATE Messages
+     SET whatsapp_delivery_status = 'failed',
+         whatsapp_delivery_error = 'El servidor se reinició durante el envío; revisa WhatsApp antes de reintentar.'
+     WHERE whatsapp_delivery_status = 'sending'`,
+  );
 
   // Tabla de contactos guardados
   await db.peticion(
@@ -138,10 +194,93 @@ const tables = async () => {
     days VARCHAR(64) DEFAULT 'mon,tue,wed,thu,fri,sat,sun',
     start_time VARCHAR(5) DEFAULT '00:00',
     end_time VARCHAR(5) DEFAULT '23:59',
+    time_zone VARCHAR(64) DEFAULT NULL,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     UNIQUE KEY unique_user_workspace (user_phone, workspace)`,
   );
+
+  try {
+    await pool.execute(
+      "ALTER TABLE NotificationSettings ADD COLUMN time_zone VARCHAR(64) DEFAULT NULL",
+    );
+  } catch (error) {
+    if (!error.message.includes("Duplicate column")) {
+      console.error("Error al agregar time_zone a NotificationSettings:", error.message);
+    }
+  }
+  try {
+    await pool.execute(
+      "ALTER TABLE NotificationSettings MODIFY COLUMN time_zone VARCHAR(64) DEFAULT NULL",
+    );
+  } catch (error) {
+    console.error("Error al normalizar time_zone en NotificationSettings:", error.message);
+  }
+
+  await db.peticion(
+    "CREATE_TABLE",
+    "SupportTickets",
+    `id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    user_phone VARCHAR(20) NOT NULL,
+    status ENUM('open', 'closed') NOT NULL DEFAULT 'open',
+    access_token_hash CHAR(64) NOT NULL,
+    admin_read_message_id BIGINT NOT NULL DEFAULT 0,
+    user_read_message_id BIGINT NOT NULL DEFAULT 0,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    INDEX idx_support_status_updated (status, updated_at),
+    INDEX idx_support_phone (user_phone)`,
+  );
+
+  for (const sql of [
+    "ALTER TABLE SupportTickets ADD COLUMN admin_read_message_id BIGINT NOT NULL DEFAULT 0",
+    "ALTER TABLE SupportTickets ADD COLUMN user_read_message_id BIGINT NOT NULL DEFAULT 0",
+  ]) {
+    try {
+      await pool.execute(sql);
+    } catch (error) {
+      if (error.code !== "ER_DUP_FIELDNAME") throw error;
+    }
+  }
+
+  await db.peticion(
+    "CREATE_TABLE",
+    "SupportMessages",
+    `id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    ticket_id BIGINT NOT NULL,
+    sender ENUM('user', 'admin') NOT NULL,
+    body TEXT NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_support_ticket_created (ticket_id, created_at),
+    FOREIGN KEY (ticket_id) REFERENCES SupportTickets(id) ON DELETE CASCADE`,
+  );
+
+  await db.peticion(
+    "CREATE_TABLE",
+    "PushTokens",
+    `id INT AUTO_INCREMENT PRIMARY KEY,
+    user_id INT NOT NULL,
+    token_hash CHAR(64) NOT NULL UNIQUE,
+    token TEXT NOT NULL,
+    platform VARCHAR(20) NOT NULL DEFAULT 'android',
+    notification_style_version INT NOT NULL DEFAULT 1,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    FOREIGN KEY (user_id) REFERENCES Users(id) ON DELETE CASCADE`,
+  );
+
+  try {
+    await pool.execute(
+      "ALTER TABLE PushTokens ADD COLUMN notification_style_version INT NOT NULL DEFAULT 1",
+    );
+  } catch (error) {
+    if (!error.message.includes("Duplicate column")) {
+      console.error(
+        "Error al agregar notification_style_version a PushTokens:",
+        error.message,
+      );
+    }
+  }
 
   // Tabla de respuestas rápidas personalizadas
   await db.peticion(
@@ -174,13 +313,10 @@ const tables = async () => {
     if (adminPassword) {
       const hashedPassword = await bcrypt.hash(adminPassword, SALT_ROUNDS);
       await conn.query(
-        `INSERT INTO Admins (username, password) VALUES (?, ?)
-         ON DUPLICATE KEY UPDATE password = VALUES(password)`,
+        `INSERT IGNORE INTO Admins (username, password) VALUES (?, ?)`,
         [adminUsername, hashedPassword],
       );
-      console.log(
-        `✅ Administrador ${adminUsername} configurado desde ADMIN_PASSWORD`,
-      );
+      console.log(`✅ Administrador ${adminUsername} verificado`);
     } else {
       const [rows] = await conn.query("SELECT COUNT(*) as count FROM Admins");
       if (rows[0].count === 0) {

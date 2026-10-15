@@ -30,7 +30,7 @@ const uploadAudio = async (audioBase64) => {
   try {
     const result = await cloudinary.uploader.upload(audioBase64, {
       folder: "switchear/chat",
-      resource_type: "auto",
+      resource_type: "video",
     });
     return result.secure_url;
   } catch (error) {

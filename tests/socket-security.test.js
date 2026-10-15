@@ -107,6 +107,54 @@ describe("Autorización de eventos Socket.io", () => {
     expect(executeMock).not.toHaveBeenCalled();
   });
 
+  it("recupera del historial los mensajes guardados mientras el cliente estaba desconectado", async () => {
+    const userPhone = "+573001234567";
+    const contactPhone = "+573109876543";
+    const { socket } = await connectedSocket(userPhone);
+    executeMock.mockReset();
+    queryMock.mockReset();
+    executeMock.mockResolvedValueOnce([[{ total: 1 }]]);
+    queryMock.mockResolvedValueOnce([[
+      {
+        id: 91,
+        sender_phone: contactPhone,
+        receiver_phone: userPhone,
+        text: "Mensaje recibido mientras estaba desconectada",
+        type: "text",
+        images: JSON.stringify([
+          "https://res.cloudinary.com/test/image/upload/offline.jpg",
+        ]),
+        is_read: 0,
+        created_at: new Date("2026-10-08T12:00:00.000Z"),
+      },
+    ]]);
+
+    await socket.trigger("load_history", {
+      senderPhone: userPhone,
+      receiverPhone: contactPhone,
+    });
+
+    expect(socket.emit).toHaveBeenCalledWith(
+      "history_loaded",
+      expect.objectContaining({
+        receiverPhone: contactPhone,
+        history: [
+          expect.objectContaining({
+            id: 91,
+            senderPhone: contactPhone,
+            receiverPhone: userPhone,
+            text: "Mensaje recibido mientras estaba desconectada",
+            images: [
+              "https://res.cloudinary.com/test/image/upload/offline.jpg",
+            ],
+            from: "them",
+            isRead: false,
+          }),
+        ],
+      }),
+    );
+  });
+
   it("marca como leídos solo mensajes del contacto dirigidos al usuario autenticado", async () => {
     const { io, socket } = await connectedSocket();
     executeMock.mockClear();

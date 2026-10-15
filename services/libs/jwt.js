@@ -1,5 +1,6 @@
 import jwt from "jsonwebtoken";
 import dotenv from "dotenv";
+import pool from "./db.js";
 dotenv.config();
 
 /**
@@ -102,7 +103,7 @@ export const checkAdminToken = (req, res, next) => {
  * Middleware de Express para rutas protegidas.
  * Adjunta el payload al req.user y llama a next().
  */
-export const checkToken = (req, res, next) => {
+export const checkToken = async (req, res, next) => {
   try {
     const authHeader = req.headers.authorization;
 
@@ -122,12 +123,44 @@ export const checkToken = (req, res, next) => {
       });
     }
 
+    if (payload.role !== "admin") {
+      if (payload.id == null || typeof payload.phone !== "string") {
+        return res.status(401).json({
+          success: false,
+          message: "La sesión no identifica una cuenta válida.",
+        });
+      }
+      const [users] = await pool.execute(
+        "SELECT account_status FROM Users WHERE id = ? AND phone = ?",
+        [payload.id, payload.phone],
+      );
+      if (users.length === 0) {
+        return res.status(401).json({
+          success: false,
+          message: "La cuenta de esta sesión ya no existe.",
+        });
+      }
+      if (users[0].account_status === "blocked") {
+        return res.status(403).json({
+          success: false,
+          message: "Esta cuenta está bloqueada. Contacta al administrador.",
+        });
+      }
+      if (users[0].account_status !== "active") {
+        return res.status(403).json({
+          success: false,
+          message: "Esta cuenta no está activa.",
+        });
+      }
+    }
+
     req.user = payload; // disponible en el siguiente handler
     next();
   } catch (error) {
-    return res.status(401).json({
+    console.error("checkToken error:", error);
+    return res.status(500).json({
       success: false,
-      message: "Error al verificar el token",
+      message: "No se pudo verificar la sesión.",
     });
   }
 };

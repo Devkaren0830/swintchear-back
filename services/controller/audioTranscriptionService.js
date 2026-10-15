@@ -3,17 +3,25 @@ import path from "path";
 import os from "os";
 import { exec } from "child_process";
 import util from "util";
+import { Worker } from "worker_threads";
 import ffmpegPath from "ffmpeg-static";
-import pkgWavefile from "wavefile";
-import { pipeline, env } from "@xenova/transformers";
-
-const { WaveFile } = pkgWavefile;
-const MAX_LOCAL_AUDIO_SECONDS = 10 * 60;
-
-// Permite cargar el modelo local de Whisper en Node.js
-env.allowRemoteModels = true;
 
 const execPromise = util.promisify(exec);
+const MAX_LOCAL_AUDIO_SECONDS = 10 * 60;
+
+// Worker que corre la inferencia de Whisper fuera del hilo principal.
+const WHISPER_WORKER_URL = new URL("./whisperWorker.js", import.meta.url);
+
+// Cuántas transcripciones locales pueden esperar en cola antes de rechazar.
+const MAX_QUEUE = 3;
+// Si una inferencia no termina en este tiempo, se mata el worker y se
+// arranca uno nuevo (si no, la cola se quedaría bloqueada para siempre).
+const JOB_TIMEOUT_MS = 6 * 60 * 1000;
+// Tras un 429 de OpenAI (sin créditos), cuánto tiempo se salta la API.
+const OPENAI_RETRY_MS = Number(
+  process.env.OPENAI_RETRY_MS || 15 * 60 * 1000,
+);
+const OPENAI_TIMEOUT_MS = 30_000;
 
 export function isAllowedAudioUrl(audioSource) {
   try {
@@ -30,58 +38,144 @@ export function isAllowedAudioUrl(audioSource) {
 
 export class AudioTranscriptionService {
   constructor() {
-    this.transcriberPipeline = null;
-    this.isPipelineLoading = false;
     this.transcriptionModel =
       process.env.TRANSCRIPTION_MODEL || "Xenova/whisper-tiny";
+
+    // ── Worker local (Whisper) ────────────────────────────────
+    this.worker = null;
+    this.jobs = new Map(); // id -> { resolve, reject, timer }
+    this.queue = []; // trabajos locales pendientes
+    this.running = null; // trabajo local en curso
+    this.nextJobId = 1;
+
+    // Dedupe: la misma fuente de audio en vuelo comparte la promesa.
+    this.inFlightBySource = new Map();
+
+    // ── Circuit breaker de OpenAI ─────────────────────────────
+    this.openaiBlockedUntil = 0;
+  }
+
+  // ────────────────────────────────────────────────────────────
+  //  Worker local de Whisper
+  // ────────────────────────────────────────────────────────────
+  ensureWorker() {
+    if (this.worker) return this.worker;
+
+    const worker = new Worker(WHISPER_WORKER_URL);
+    worker.on("message", (msg) => this.onWorkerMessage(msg));
+    worker.on("error", (err) => this.retireWorker(worker, err));
+    worker.on("exit", (code) =>
+      this.retireWorker(
+        worker,
+        code === 0 ? null : new Error(`El worker de Whisper terminó con código ${code}`),
+      ),
+    );
+    this.worker = worker;
+    console.log(
+      `🧵 [Whisper Node] Worker de transcripción iniciado (threadId ${worker.threadId})`,
+    );
+    return worker;
+  }
+
+  onWorkerMessage(msg) {
+    const job = this.jobs.get(msg.id);
+    if (!job) return;
+
+    clearTimeout(job.timer);
+    this.jobs.delete(msg.id);
+    this.running = null;
+
+    if (msg.ok) job.resolve(msg.result);
+    else job.reject(new Error(msg.error || "No se pudo transcribir el audio"));
+
+    this.processQueue();
   }
 
   /**
-   * Inicializar el pipeline local de Whisper en Node.js (@xenova/transformers)
-   * Usa whisper-tiny por defecto para evitar que el proceso consuma toda la
-   * memoria disponible en equipos donde también se ejecuta VS Code.
+   * Descarta un worker muerto o colgado: rechaza el trabajo en curso y deja
+   * la lista lista para arrancar uno nuevo con la siguiente petición.
    */
-  async getTranscriber() {
-    if (this.transcriberPipeline) return this.transcriberPipeline;
-
-    if (this.isPipelineLoading) {
-      while (this.isPipelineLoading) {
-        await new Promise((resolve) => setTimeout(resolve, 200));
-      }
-      return this.transcriberPipeline;
+  retireWorker(worker, error) {
+    if (this.worker !== worker) return; // ya fue reemplazado
+    this.worker = null;
+    try {
+      worker.terminate();
+    } catch {
+      /* el worker ya no existe */
     }
+
+    const failure =
+      error || new Error("El proceso de transcripción local se interrumpió");
+    for (const job of this.jobs.values()) {
+      clearTimeout(job.timer);
+      job.reject(failure);
+    }
+    this.jobs.clear();
+    this.running = null;
+
+    if (error) {
+      console.error("❌ [Whisper Node] Worker inesperado:", error.message);
+    }
+    this.processQueue();
+  }
+
+  processQueue() {
+    if (this.running || this.queue.length === 0) return;
+
+    const item = this.queue.shift();
+    this.running = item;
+    const id = String(this.nextJobId++);
+
+    const timer = setTimeout(() => {
+      console.error(
+        `⏱️ [Whisper Node] Trabajo ${id} superó ${JOB_TIMEOUT_MS / 60000} min, reiniciando worker.`,
+      );
+      this.retireWorker(
+        this.worker,
+        new Error("La transcripción local superó el tiempo máximo permitido"),
+      );
+    }, JOB_TIMEOUT_MS);
+
+    this.jobs.set(id, {
+      resolve: item.resolve,
+      reject: item.reject,
+      timer,
+    });
 
     try {
-      this.isPipelineLoading = true;
-      console.log(
-        `🤖 [Whisper Node] Cargando modelo local ${this.transcriptionModel}...`,
-      );
-
-      this.transcriberPipeline = await pipeline(
-        "automatic-speech-recognition",
-        this.transcriptionModel,
-      );
-      console.log("✅ [Whisper Node] Modelo local listo y cargado en memoria");
-      return this.transcriberPipeline;
+      this.ensureWorker().postMessage({
+        id,
+        filePath: item.filePath,
+        model: this.transcriptionModel,
+        maxSeconds: MAX_LOCAL_AUDIO_SECONDS,
+      });
     } catch (err) {
-      console.error(
-        `❌ [Whisper Node] Error al cargar ${this.transcriptionModel}, probando con whisper-tiny:`,
-        err.message,
-      );
-      try {
-        this.transcriberPipeline = await pipeline(
-          "automatic-speech-recognition",
-          "Xenova/whisper-tiny",
-        );
-        return this.transcriberPipeline;
-      } catch (e) {
-        console.error("❌ Error fatal al cargar pipeline local:", e);
-        return null;
-      }
-    } finally {
-      this.isPipelineLoading = false;
+      clearTimeout(timer);
+      this.jobs.delete(id);
+      this.running = null;
+      item.reject(err);
     }
   }
+
+  /** Encola una transcripción local. Siempre en serie: una a la vez. */
+  runLocalTranscription(filePath) {
+    return new Promise((resolve, reject) => {
+      if (this.queue.length >= MAX_QUEUE) {
+        reject(
+          new Error(
+            "Ya hay varias transcripciones en cola. Intenta de nuevo en unos segundos.",
+          ),
+        );
+        return;
+      }
+      this.queue.push({ filePath, resolve, reject });
+      this.processQueue();
+    });
+  }
+
+  // ────────────────────────────────────────────────────────────
+  //  Preprocesamiento
+  // ────────────────────────────────────────────────────────────
 
   /**
    * Preprocesamiento del Audio:
@@ -91,7 +185,10 @@ export class AudioTranscriptionService {
    */
   async preprocessAudio(inputFilePath) {
     const tempDir = os.tmpdir();
-    const outputFilePath = path.join(tempDir, `processed_${Date.now()}.wav`);
+    const outputFilePath = path.join(
+      tempDir,
+      `processed_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.wav`,
+    );
 
     try {
       const ffmpegBin = ffmpegPath || "ffmpeg";
@@ -121,100 +218,35 @@ export class AudioTranscriptionService {
     }
   }
 
-  /**
-   * Transcribir usando el modelo Whisper local en Node (@xenova/transformers)
-   */
-  async transcribeWithNodeLibrary(filePath) {
-    try {
-      const transcriber = await this.getTranscriber();
-      if (!transcriber) {
-        throw new Error(
-          "El modelo de transcripción no se pudo cargar en Node.js",
-        );
-      }
+  // ────────────────────────────────────────────────────────────
+  //  OpenAI (API) con circuit breaker
+  // ────────────────────────────────────────────────────────────
 
-      const fileBuffer = fs.readFileSync(filePath);
-      const wav = new WaveFile(fileBuffer);
+  /** Solo llama a OpenAI si hay key y no estamos en la ventana de bloqueo. */
+  canUseOpenAI() {
+    return (
+      Boolean(process.env.OPENAI_API_KEY) &&
+      Date.now() >= this.openaiBlockedUntil
+    );
+  }
 
-      // Verificación explícita del formato real del audio antes de transcribir.
-      // Si sampleRate no es 16000 o numChannels no es 1, el paso de ffmpeg falló
-      // silenciosamente y este es el origen más probable de una mala transcripción.
-      const sampleRate = wav.fmt.sampleRate;
-      const numChannels = wav.fmt.numChannels;
-      const bytesPerSample = wav.fmt.bitsPerSample / 8;
-      const audioDuration =
-        wav.data.samples.length /
-        (sampleRate * numChannels * bytesPerSample);
-      console.log(
-        `🔎 [Whisper Node] Audio recibido -> sampleRate: ${sampleRate}Hz, canales: ${numChannels}, duración: ${audioDuration.toFixed(1)}s`,
-      );
-      if (
-        !Number.isFinite(audioDuration) ||
-        audioDuration > MAX_LOCAL_AUDIO_SECONDS
-      ) {
-        throw new Error(
-          `El audio supera el máximo de ${MAX_LOCAL_AUDIO_SECONDS / 60} minutos para transcripción local`,
-        );
-      }
-      if (sampleRate !== 16000 || numChannels !== 1) {
-        console.warn(
-          "⚠️ [Whisper Node] El audio NO está en 16kHz mono. La calidad de la transcripción puede verse afectada.",
-        );
-      }
-
-      // Asegurar muestras float32
-      wav.toBitDepth("32f");
-      let samples = wav.getSamples();
-      if (Array.isArray(samples)) {
-        samples = samples[0];
-      }
-
-      console.log("🎙️ [Whisper Node] Procesando muestras de audio reales...");
-      const result = await transcriber(samples, {
-        language: "spanish",
-        task: "transcribe",
-        return_timestamps: "word",
-        // Whisper solo "ve" ventanas de 30s de forma nativa. Sin chunking,
-        // cualquier audio más largo que eso se corta o se transcribe mal.
-        chunk_length_s: 30,
-        stride_length_s: 5,
-        // Reduce el riesgo de que el modelo repita o alucine frases en silencios largos
-        condition_on_previous_text: false,
-      });
-
-      const text = result.text ? result.text.trim() : "";
-      const chunks = result.chunks || [];
-      const words = chunks.map((chunk) => ({
-        word: chunk.text,
-        start: chunk.timestamp ? chunk.timestamp[0] : 0,
-        end: chunk.timestamp ? chunk.timestamp[1] : 0,
-      }));
-
-      return {
-        text: text || "No se pudo detectar audio legible en la grabación.",
-        words: words,
-        duration: words.length > 0 ? words[words.length - 1].end : 0,
-      };
-    } catch (err) {
-      console.error("❌ [Whisper Node] Error al transcribir:", err.message);
-      return {
-        text: "No se pudo procesar la transcripción del audio.",
-        words: [],
-        duration: 0,
-      };
-    }
+  /** Salta OpenAI temporalmente (p. ej. sin créditos) y avisa una sola vez. */
+  disableOpenAI(reason) {
+    if (Date.now() < this.openaiBlockedUntil) return;
+    this.openaiBlockedUntil = Date.now() + OPENAI_RETRY_MS;
+    console.warn(
+      `⏸️ [OpenAI] API omitida por ${Math.round(OPENAI_RETRY_MS / 60000)} min (${reason}). Se reintenta sola.`,
+    );
   }
 
   /**
-   * Transcripción usando la API de OpenAI (whisper-1 / gpt-4o-transcribe).
-   * Normalmente da mejor precisión que el modelo local, especialmente con
-   * audio comprimido o con ruido, como el que suele venir de Cloudinary.
-   * Requiere OPENAI_API_KEY. Devuelve null si no está disponible o falla,
-   * para poder hacer fallback al modelo local sin romper el flujo.
+   * Transcripción usando la API de OpenAI (whisper-1).
+   * Normalmente da mejor precisión que el modelo local. Devuelve null si no
+   * está disponible o falla, para poder hacer fallback al modelo local sin
+   * romper el flujo.
    */
   async transcribeWithOpenAI(filePath) {
-    const apiKey = process.env.OPENAI_API_KEY;
-    if (!apiKey) return null;
+    if (!this.canUseOpenAI()) return null;
 
     try {
       const fileBuffer = fs.readFileSync(filePath);
@@ -229,8 +261,9 @@ export class AudioTranscriptionService {
         "https://api.openai.com/v1/audio/transcriptions",
         {
           method: "POST",
-          headers: { Authorization: `Bearer ${apiKey}` },
+          headers: { Authorization: `Bearer ${process.env.OPENAI_API_KEY}` },
           body: form,
+          signal: AbortSignal.timeout(OPENAI_TIMEOUT_MS),
         },
       );
 
@@ -241,6 +274,13 @@ export class AudioTranscriptionService {
           response.status,
           errText,
         );
+        if (
+          response.status === 429 ||
+          response.status === 403 ||
+          /insufficient_quota|credit_balance_exhausted/.test(errText)
+        ) {
+          this.disableOpenAI(`HTTP ${response.status}`);
+        }
         return null;
       }
 
@@ -268,11 +308,11 @@ export class AudioTranscriptionService {
   }
 
   /**
-   * Refinar texto (si se cuenta con API key o procesamiento básico)
+   * Refinar texto con LLM. Se salta si no hay key o si OpenAI está bloqueado
+   * por falta de créditos (así no se suma otra llamada muerta por audio).
    */
   async refineText(rawText) {
-    const apiKey = process.env.OPENAI_API_KEY;
-    if (!apiKey || !rawText) return rawText;
+    if (!rawText || !this.canUseOpenAI()) return rawText;
 
     const systemPrompt =
       "Eres un asistente experto en corrección de texto y gramática en español.";
@@ -285,7 +325,7 @@ export class AudioTranscriptionService {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
-            Authorization: `Bearer ${apiKey}`,
+            Authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
           },
           body: JSON.stringify({
             model: "gpt-4o",
@@ -295,10 +335,22 @@ export class AudioTranscriptionService {
             ],
             temperature: 0.2,
           }),
+          signal: AbortSignal.timeout(OPENAI_TIMEOUT_MS),
         },
       );
 
-      if (!response.ok) return rawText;
+      if (!response.ok) {
+        if (response.status === 429 || response.status === 403) {
+          const errText = await response.text().catch(() => "");
+          this.disableOpenAI(`HTTP ${response.status} en refineText`);
+          console.error(
+            "❌ [OpenAI refineText] Error de API:",
+            response.status,
+            errText,
+          );
+        }
+        return rawText;
+      }
       const data = await response.json();
       return (
         data.choices?.[0]?.message?.content?.trim().replace(/^"|"$/g, "") ||
@@ -309,12 +361,51 @@ export class AudioTranscriptionService {
     }
   }
 
+  // ────────────────────────────────────────────────────────────
+  //  Transcripción local (worker)
+  // ────────────────────────────────────────────────────────────
+
+  /**
+   * Corre Whisper en el worker thread. Delega todo el trabajo pesado
+   * (lectura del WAV, carga del modelo e inferencia) para no bloquear el
+   * event loop del servidor.
+   */
+  async transcribeWithNodeLibrary(filePath) {
+    console.log(
+      "ℹ️ [Transcripción] Usando modelo local (Xenova/whisper) como fallback",
+    );
+    return this.runLocalTranscription(filePath);
+  }
+
+  // ────────────────────────────────────────────────────────────
+  //  Flujo principal
+  // ────────────────────────────────────────────────────────────
+
   /**
    * Flujo principal de transcripción de audio (compatible con URLs HTTPS de Cloudinary, Base64 o blobs)
    */
   async transcribeAudio(audioSource) {
+    // Si la misma fuente ya se está transcribir, se comparte el resultado en
+    // vez de encolar una copia (doble click / reintentos del cliente).
+    const inFlight = this.inFlightBySource.get(audioSource);
+    if (inFlight) {
+      console.log("🔁 [Transcripción] Fuente ya en proceso, reutilizando resultado");
+      return inFlight;
+    }
+
+    const task = this.transcribeAudioInternal(audioSource);
+    this.inFlightBySource.set(audioSource, task);
+    const release = () => this.inFlightBySource.delete(audioSource);
+    task.then(release, release);
+
+    return task;
+  }
+
+  async transcribeAudioInternal(audioSource) {
     const tempDir = os.tmpdir();
-    const inputFilePath = path.join(tempDir, `input_${Date.now()}.bin`);
+    const unique = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const inputFilePath = path.join(tempDir, `input_${unique}.bin`);
+    let processedFilePath = null;
     const maxAudioBytes = 25 * 1024 * 1024;
 
     try {
@@ -364,35 +455,20 @@ export class AudioTranscriptionService {
       }
 
       // 2. Preprocesamiento con ffmpeg (Soporta mp3, ogg, webm, m4a, wav provenientes de Cloudinary -> 16kHz mono PCM)
-      const processedFilePath = await this.preprocessAudio(inputFilePath);
+      processedFilePath = await this.preprocessAudio(inputFilePath);
 
       // 3. Intentar transcripción con la API de OpenAI primero (más precisa).
-      //    Si no hay API key configurada o falla, se hace fallback al modelo local.
+      //    Si no hay key, está bloqueada por créditos o falla, se va al modelo
+      //    local que corre en el worker thread.
       let finalResult = await this.transcribeWithOpenAI(processedFilePath);
       let usedOpenAI = !!finalResult;
 
       if (!finalResult) {
-        console.log(
-          "ℹ️ [Transcripción] Usando modelo local (Xenova/whisper) como fallback",
-        );
         finalResult = await this.transcribeWithNodeLibrary(processedFilePath);
       }
 
-      // 4. Refinamiento opcional del texto (solo tiene sentido aplicarlo si vino del modelo
-      //    local; si ya usamos la API de OpenAI, el texto ya suele venir limpio, pero
-      //    igual se puede pasar por refineText sin problema)
+      // 4. Refinamiento opcional del texto (se salta si OpenAI está bloqueado)
       const refinedText = await this.refineText(finalResult.text);
-
-      // Limpieza de temporales
-      try {
-        if (fs.existsSync(inputFilePath)) fs.unlinkSync(inputFilePath);
-        if (
-          processedFilePath !== inputFilePath &&
-          fs.existsSync(processedFilePath)
-        ) {
-          fs.unlinkSync(processedFilePath);
-        }
-      } catch (e) {}
 
       return {
         success: true,
@@ -404,10 +480,17 @@ export class AudioTranscriptionService {
       };
     } catch (error) {
       console.error("[AudioTranscriptionService] Error:", error.message);
-      try {
-        if (fs.existsSync(inputFilePath)) fs.unlinkSync(inputFilePath);
-      } catch (e) {}
       throw error;
+    } finally {
+      // Limpieza de temporales (siempre, aunque falle). El Set evita borrar
+      // dos veces el mismo archivo cuando ffmpeg no corrió y preprocessAudio
+      // devolvió el archivo de entrada.
+      const temps = new Set([inputFilePath, processedFilePath]);
+      for (const tmp of temps) {
+        try {
+          if (tmp && fs.existsSync(tmp)) fs.unlinkSync(tmp);
+        } catch (e) {}
+      }
     }
   }
 }

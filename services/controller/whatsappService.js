@@ -1,11 +1,21 @@
 import crypto from "crypto";
 import dotenv from "dotenv";
 import pool from "../libs/db.js";
-import { emailTransporter } from "../libs/email.js";
+import { isValidTimeZone } from "../libs/notificationSchedule.js";
 import Utils_DB from "../utils/utils_db.js";
 import { generateToken } from "../libs/jwt.js";
 import { isValidPhoneNumber } from "libphonenumber-js";
-import { sendWhatsAppMessage, getConnectionStatus, markNumberAsVerified } from "../libs/whatsapp.js";
+import {
+  sendWhatsAppMessage,
+  getConnectionStatus,
+  markNumberAsVerified,
+} from "../libs/whatsapp.js";
+import {
+  peekSendLimit,
+  commitSendLimit,
+  getSendLimitRemaining,
+  formatWaitTime,
+} from "../libs/otpRateLimit.js";
 
 dotenv.config();
 
@@ -16,124 +26,18 @@ function generateOTP() {
   return String(num).padStart(6, "0");
 }
 
-// ── Rate limit de envío de OTP (3 por número cada 10 minutos) ──
-const OTP_SEND_WINDOW_MS = 10 * 60 * 1000;
-const OTP_SEND_MAX = 3;
-const otpSendLimits = new Map();
-
-function checkSendLimit(phone) {
-  const now = Date.now();
-  const entry = otpSendLimits.get(phone);
-
-  if (!entry || now - entry.firstTs > OTP_SEND_WINDOW_MS) {
-    otpSendLimits.set(phone, { firstTs: now, count: 1 });
-    return { allowed: true, retryAfterMs: 0 };
-  }
-
-  if (entry.count >= OTP_SEND_MAX) {
-    return {
-      allowed: false,
-      retryAfterMs: OTP_SEND_WINDOW_MS - (now - entry.firstTs),
-    };
-  }
-
-  entry.count += 1;
-  return { allowed: true, retryAfterMs: 0 };
-}
-
-// Cuánto falta para poder volver a enviar (sin consumir intentos)
-function getSendLimitRemaining(phone) {
-  const now = Date.now();
-  const entry = otpSendLimits.get(phone);
-  if (!entry || now - entry.firstTs > OTP_SEND_WINDOW_MS) return 0;
-  if (entry.count >= OTP_SEND_MAX) {
-    return OTP_SEND_WINDOW_MS - (now - entry.firstTs);
-  }
-  return 0;
-}
-
-function formatWaitTime(ms) {
-  if (ms <= 0) return "ahora mismo";
-  const minutes = Math.ceil(ms / 60000);
-  if (minutes < 1) return "menos de un minuto";
-  return `${minutes} minuto${minutes > 1 ? "s" : ""}`;
+/** Envía la respuesta estándar de "límite alcanzado" con Retry-After. */
+function sendRateLimited(res, retryAfterMs) {
+  res.set("Retry-After", String(Math.max(1, Math.ceil(retryAfterMs / 1000))));
+  return res.status(429).json({
+    success: false,
+    message: `Has solicitado demasiados códigos. Vuelve a intentar en ${formatWaitTime(retryAfterMs)}.`,
+    retryAfterMs,
+  });
 }
 
 // ── Límite de intentos de verificación (5 por código) ──────────
 const OTP_MAX_ATTEMPTS = 5;
-
-/**
- * Envía el OTP por correo electrónico usando Nodemailer.
- * Requiere SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS en .env
- */
-async function sendOTPByEmail(email, code, fullPhone) {
-  const host = process.env.SMTP_HOST;
-  const user = process.env.SMTP_USER;
-  const pass = process.env.SMTP_PASS;
-  const from = process.env.SMTP_FROM || `"Switchear" <${user}>`;
-
-  if (!host || !user || !pass) {
-    console.log(
-      `📧 [Email Simulado] OTP para ${fullPhone} (${email}): [ ${code} ]`,
-    );
-    return true;
-  }
-
-  const transporter = emailTransporter;
-
-  try {
-    // Asuntos variados para email
-    const subjects = [
-      `Tu código de Switchear: ${code}`,
-      `Switchear — Verifica tu cuenta`,
-      `Código de acceso: ${code}`,
-      `Verificación Switchear — ${code}`,
-    ];
-    const subject = subjects[Math.floor(Math.random() * subjects.length)];
-
-    const res = await transporter.sendMail({
-      from,
-      to: email,
-      subject,
-      html: `
-        <div style="font-family:'Segoe UI',Arial,sans-serif;max-width:480px;margin:0 auto;background:#0f172a;border-radius:16px;padding:40px 32px;color:#e2e8f0;">
-          <div style="text-align:center;margin-bottom:24px;">
-            <h1 style="color:#10b981;font-size:28px;margin:0;">Switchear</h1>
-            <p style="color:#94a3b8;font-size:13px;margin-top:4px;text-transform:uppercase;letter-spacing:2px;">Verificación de cuenta</p>
-          </div>
-          <p style="font-size:15px;line-height:1.6;color:#cbd5e1;">
-            Hola, tu código de verificación para el número <strong style="color:#10b981;">${fullPhone}</strong> es:
-          </p>
-          <div style="text-align:center;margin:28px 0;">
-            <span style="display:inline-block;background:linear-gradient(135deg,#10b981,#06b6d4);color:white;font-size:36px;font-weight:800;letter-spacing:12px;padding:16px 32px;border-radius:12px;box-shadow:0 4px 20px rgba(16,185,129,0.3);">${code}</span>
-          </div>
-          <p style="font-size:13px;color:#94a3b8;text-align:center;">
-            Este código expira en <strong>5 minutos</strong>. No lo compartas con nadie.
-          </p>
-          <hr style="border:none;border-top:1px solid #1e293b;margin:24px 0;">
-          <p style="font-size:11px;color:#64748b;text-align:center;">
-            Si no solicitaste este código, ignora este mensaje.<br/>
-            © 2026 Switchear Inc.
-          </p>
-        </div>
-      `,
-    });
-
-    console.log(
-      `📧 [Email] OTP enviado a ${email} para ${fullPhone}: ${JSON.stringify(res)}`,
-    );
-    return true;
-  } catch (error) {
-    console.error(
-      "❌ [Email] Error al enviar:",
-      error?.message || error?.code || JSON.stringify(error) || error,
-    );
-    console.log(
-      `📧 [Email Simulado] OTP para ${fullPhone} (${email}): [ ${code} ]`,
-    );
-    return false;
-  }
-}
 
 /**
  * Envía el OTP por Telegram usando la Bot API.
@@ -236,12 +140,11 @@ class WhatsAppService {
   /**
    * POST /api/send-otp
    * Registra o actualiza el usuario con un nuevo OTP.
-   * Acepta `deliveryMethod` para elegir el canal: "whatsapp" | "telegram" | "email"
-   * Si es "email", también requiere el campo `email`.
+   * Acepta `deliveryMethod` para elegir el canal: "whatsapp" | "telegram".
    */
   async sendOTP(req, res) {
     try {
-      const { phoneNumber, countryCode, deliveryMethod, email } = req.body;
+      const { phoneNumber, countryCode, deliveryMethod } = req.body;
 
       if (!phoneNumber || !countryCode) {
         return res.status(400).json({
@@ -250,14 +153,12 @@ class WhatsAppService {
         });
       }
 
-      // Email es el método por defecto (más seguro que WhatsApp para OTP)
-      const method = deliveryMethod || "email";
-
-      // Validar email si el método es correo
-      if (method === "email" && !email) {
-        return res.status(400).json({
+      const method = deliveryMethod || "whatsapp";
+      if (method === "email") {
+        return res.status(503).json({
           success: false,
-          message: "El correo electrónico es requerido para envío por email",
+          message:
+            "El envío de códigos por correo está temporalmente desactivado. Selecciona WhatsApp.",
         });
       }
 
@@ -271,14 +172,11 @@ class WhatsAppService {
         });
       }
 
-      // Rate limit: máximo 3 solicitudes por número cada 10 minutos
-      const limit = checkSendLimit(fullPhone);
+      // Rate limit: máximo 3 envíos exitosos por número cada 10 minutos.
+      // Solo se consulta aquí; el cupo se consume después de enviar (commit).
+      const limit = peekSendLimit(fullPhone);
       if (!limit.allowed) {
-        return res.status(429).json({
-          success: false,
-          message: `Has solicitado demasiados códigos. Vuelve a intentar en ${formatWaitTime(limit.retryAfterMs)}.`,
-          retryAfterMs: limit.retryAfterMs,
-        });
+        return sendRateLimited(res, limit.retryAfterMs);
       }
 
       const code = generateOTP();
@@ -292,6 +190,12 @@ class WhatsAppService {
       const existing = await this._db.select("Users", { phone: fullPhone });
 
       if (existing.length > 0) {
+        if (existing[0].account_status === "blocked") {
+          return res.status(403).json({
+            success: false,
+            message: "Esta cuenta está bloqueada. Contacta al administrador.",
+          });
+        }
         // Actualizar OTP existente
         await this._db.update(
           "Users",
@@ -309,9 +213,6 @@ class WhatsAppService {
         case "telegram":
           sent = await sendOTPByTelegram(code, fullPhone);
           break;
-        case "email":
-          sent = await sendOTPByEmail(email, code, fullPhone);
-          break;
         case "whatsapp":
         default:
           // Pasar el teléfono del usuario para tracking de estado
@@ -319,22 +220,24 @@ class WhatsAppService {
           break;
       }
 
-      // Si el envío realmente falló, devolver error para que el front no avance
+      // Si el envío realmente falló, devolver error para que el front no
+      // avance. NO se consume el cupo: un fallo de SMTP/reintento no debe
+      // bloquear al usuario con un 429.
       if (!sent) {
-        return res.status(500).json({
+        return res.status(503).json({
           success: false,
           message:
             "No se pudo enviar el código de verificación. Intenta de nuevo más tarde.",
+          retryAfterMs: 0,
         });
       }
 
-      // Siempre imprimir en consola como respaldo
-      console.log(`\n📱 OTP para ${fullPhone}: [ ${code} ] (via ${method})\n`);
+      // Envío exitoso (o modo simulado en desarrollo): recién ahora consume el cupo
+      commitSendLimit(fullPhone);
 
       const methodLabels = {
         whatsapp: "WhatsApp",
         telegram: "Telegram",
-        email: "correo electrónico",
       };
 
       return res.status(200).json({
@@ -378,11 +281,20 @@ class WhatsAppService {
       }
 
       const user = users[0];
+      if (user.account_status === "blocked") {
+        return res.status(403).json({
+          success: false,
+          message: "Esta cuenta está bloqueada. Contacta al administrador.",
+        });
+      }
       const otpData = JSON.parse(user.otp_code);
 
       // Bloqueado por demasiados intentos fallidos
       if (otpData.blocked) {
         const waitMs = getSendLimitRemaining(fullPhone);
+        if (waitMs > 0) {
+          res.set("Retry-After", String(Math.ceil(waitMs / 1000)));
+        }
         return res.status(429).json({
           success: false,
           message:
@@ -412,6 +324,9 @@ class WhatsAppService {
         );
         if (blocked) {
           const waitMs = getSendLimitRemaining(fullPhone);
+          if (waitMs > 0) {
+            res.set("Retry-After", String(Math.ceil(waitMs / 1000)));
+          }
           return res.status(429).json({
             success: false,
             message:
@@ -658,9 +573,10 @@ class WhatsAppService {
         contact: {
           id: cleanPhone,
           phone: cleanPhone,
-          name: cleanPhone === currentUserPhone
-            ? `${displayName} (Yo)`
-            : displayName,
+          name:
+            cleanPhone === currentUserPhone
+              ? `${displayName} (Yo)`
+              : displayName,
           avatar: (displayName || "U").substring(0, 2).toUpperCase(),
           status: "online",
           workspace: workspace || "personal",
@@ -729,7 +645,7 @@ class WhatsAppService {
     try {
       const { phone } = req.user;
       const [rows] = await pool.execute(
-        `SELECT workspace, enabled, days, start_time, end_time
+        `SELECT workspace, enabled, days, start_time, end_time, time_zone
          FROM NotificationSettings
          WHERE user_phone = ?`,
         [phone],
@@ -741,6 +657,7 @@ class WhatsAppService {
           days: row.days ? row.days.split(",") : [],
           startTime: row.start_time,
           endTime: row.end_time,
+          timeZone: row.time_zone || null,
         };
         return acc;
       }, {});
@@ -764,7 +681,14 @@ class WhatsAppService {
   async saveNotificationSettings(req, res) {
     try {
       const { phone } = req.user;
-      const { workspace, enabled, days, startTime, endTime } = req.body;
+      const {
+        workspace,
+        enabled,
+        days,
+        startTime,
+        endTime,
+        timeZone = "UTC",
+      } = req.body;
 
       if (!workspace) {
         return res
@@ -773,28 +697,46 @@ class WhatsAppService {
       }
 
       const validWorkspaces = ["personal", "work", "family"];
-      const ws = validWorkspaces.includes(workspace) ? workspace : "personal";
+      if (!validWorkspaces.includes(workspace)) {
+        return res
+          .status(400)
+          .json({ success: false, message: "El workspace no es válido." });
+      }
+      if (!isValidTimeZone(timeZone)) {
+        return res
+          .status(400)
+          .json({ success: false, message: "La zona horaria no es válida." });
+      }
+      const ws = workspace;
+      const validDays = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
       const dayList = Array.isArray(days)
         ? days
         : String(days || "")
             .split(",")
             .filter(Boolean);
       const normalizedDays = Array.from(
-        new Set(dayList.map((d) => String(d).trim().toLowerCase())),
+        new Set(
+          dayList
+            .map((day) => String(day).trim().toLowerCase())
+            .filter((day) => validDays.includes(day)),
+        ),
       ).join(",");
-      const validStartTime =
-        typeof startTime === "string" && startTime.length === 5
-          ? startTime
-          : "08:00";
-      const validEndTime =
-        typeof endTime === "string" && endTime.length === 5 ? endTime : "22:00";
+      const isValidTime = (value) =>
+        typeof value === "string" && /^([01]\d|2[0-3]):[0-5]\d$/.test(value);
+      if (!isValidTime(startTime) || !isValidTime(endTime)) {
+        return res
+          .status(400)
+          .json({ success: false, message: "El horario no es válido." });
+      }
+      const validStartTime = startTime;
+      const validEndTime = endTime;
       const isEnabled = enabled === false ? 0 : 1;
 
       await pool.execute(
-        `INSERT INTO NotificationSettings (user_phone, workspace, enabled, days, start_time, end_time)
-         VALUES (?, ?, ?, ?, ?, ?)
-         ON DUPLICATE KEY UPDATE enabled = VALUES(enabled), days = VALUES(days), start_time = VALUES(start_time), end_time = VALUES(end_time)`,
-        [phone, ws, isEnabled, normalizedDays, validStartTime, validEndTime],
+        `INSERT INTO NotificationSettings (user_phone, workspace, enabled, days, start_time, end_time, time_zone)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON DUPLICATE KEY UPDATE enabled = VALUES(enabled), days = VALUES(days), start_time = VALUES(start_time), end_time = VALUES(end_time), time_zone = VALUES(time_zone)`,
+        [phone, ws, isEnabled, normalizedDays, validStartTime, validEndTime, timeZone],
       );
 
       return res.status(200).json({
@@ -805,6 +747,7 @@ class WhatsAppService {
             days: normalizedDays ? normalizedDays.split(",") : [],
             startTime: validStartTime,
             endTime: validEndTime,
+            timeZone,
           },
         },
       });

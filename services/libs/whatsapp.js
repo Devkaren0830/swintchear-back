@@ -1,10 +1,17 @@
 import makeWASocket, {
   DisconnectReason,
   fetchLatestBaileysVersion,
+  BufferJSON,
 } from "@whiskeysockets/baileys";
 import { Boom } from "@hapi/boom";
 import pino from "pino";
 import { useMySQLAuthState } from "./whatsappAuthState.js";
+import { sendAndWaitForMessageAck } from "./whatsappDelivery.js";
+import {
+  processIncomingWhatsAppMessage,
+  markMessagesAsRead,
+} from "./whatsappSync.js";
+import pool from "./db.js";
 
 let sock = null;
 let io = null; // Instancia de Socket.io para emitir estados al frontend
@@ -13,7 +20,14 @@ let connectionStatus = "disconnected";
 let connecting = false;
 let reconnectTimer = null;
 let reconnectAttempts = 0;
-const MAX_RECONNECT_ATTEMPTS = 5;
+const MAX_RECONNECT_ATTEMPTS = 10; // Aumentado de 5 a 10
+
+// ── Pairing code (sesión central) ──
+let pairingCode = null;
+let pairingMode = false;
+let pairingRequested = false;
+let pairingPhone = null;
+let pairingDone = false;
 
 // ── Anti-detección: cola de mensajes y rate limiting global ──
 const messageQueue = [];
@@ -31,8 +45,8 @@ const GLOBAL_LIMIT = {
 
 // Rate limits para números nuevos (sin conversación previa)
 const NEW_NUMBER_LIMIT = {
-  maxPerHour: 20,  // aumentado para códigos de verificación
-  maxPerDay: 50,   // aumentado para códigos de verificación
+  maxPerHour: 20, // aumentado para códigos de verificación
+  maxPerDay: 50, // aumentado para códigos de verificación
   cooldownMs: 30000, // 30 segundos (era 60s)
 };
 
@@ -40,6 +54,85 @@ const messageTimestamps = [];
 const newNumberTimestamps = new Map(); // phone -> [timestamps]
 const verifiedNumbers = new Set(); // Cache de números verificados recientemente
 const lidToPhoneCache = new Map(); // LID -> phone (para tracking de verificación)
+
+// Número del usuario actual (se establece al conectar WhatsApp)
+let currentUserPhone = null;
+
+// Track last disconnect reason for debugging
+let lastDisconnectReason = null;
+let lastDisconnectCode = null;
+
+/**
+ * Extrae el número de teléfono de un JID de WhatsApp en formato E.164.
+ * Maneja formatos como: 5491112345678@s.whatsapp.net, 5491112345678:15@s.whatsapp.net, etc.
+ * Devuelve "+<dígitos>" porque Users.phone y socket.phone guardan E.164 con "+".
+ * @param {string} jid - JID completo
+ * @returns {string|null} Número E.164 o null
+ */
+function extractPhoneFromJid(jid) {
+  if (!jid) return null;
+  // Los LID son identificadores internos de WhatsApp, no teléfonos reales.
+  if (
+    jid.includes("@g.us") ||
+    jid.includes("@lid") ||
+    jid.includes("broadcast")
+  ) {
+    return null;
+  }
+  const base = jid.split("@")[0].split(":")[0];
+  const phone = base.replace(/[^0-9]/g, "");
+  return phone.length > 0 ? `+${phone}` : null;
+}
+
+/**
+ * Obtiene el número del usuario actual de la sesión WhatsApp.
+ * @returns {Promise<string|null>} Número del usuario o null
+ */
+async function getCurrentUserPhone() {
+  if (currentUserPhone) {
+    return currentUserPhone;
+  }
+
+  try {
+    if (sock?.user?.id) {
+      const phone = extractPhoneFromJid(sock.user.id);
+      if (phone) {
+        currentUserPhone = phone;
+        return currentUserPhone;
+      }
+    }
+
+    const [rows] = await pool.execute(
+      "SELECT data_value FROM WhatsAppAuth WHERE data_key = 'creds' AND session_id = 'central' LIMIT 1",
+    );
+
+    if (rows.length > 0) {
+      const creds = JSON.parse(rows[0].data_value, BufferJSON.reviver);
+      const jid = creds?.me?.id || "";
+      const phone = extractPhoneFromJid(jid);
+      if (phone) {
+        currentUserPhone = phone;
+        return currentUserPhone;
+      }
+    }
+
+    return null;
+  } catch (error) {
+    console.error(
+      "❌ [WhatsApp] Error obteniendo número del usuario:",
+      error.message,
+    );
+    return null;
+  }
+}
+
+/**
+ * Establece el número del usuario actual (para uso externo).
+ * @param {string} phone - Número del usuario
+ */
+function setCurrentUserPhone(phone) {
+  currentUserPhone = phone;
+}
 
 function canSendMessage() {
   const now = Date.now();
@@ -203,8 +296,11 @@ function getLogger() {
 }
 
 function getReconnectDelay(attempts) {
-  // Backoff exponencial: 5s, 10s, 20s, 40s, 60s (máximo)
-  return Math.min(5000 * Math.pow(2, attempts), 60000);
+  // Backoff exponencial con jitter: 5s, 10s, 20s, 40s, 60s, 60s... (máximo 60s)
+  // Agregar jitter aleatorio (±20%) para evitar thundering herd
+  const baseDelay = Math.min(5000 * Math.pow(2, attempts), 60000);
+  const jitter = baseDelay * 0.2 * (Math.random() * 2 - 1); // ±20%
+  return Math.floor(baseDelay + jitter);
 }
 
 async function initWhatsApp() {
@@ -230,23 +326,75 @@ async function initWhatsApp() {
       // Generar ID único por sesión para no parecer bot
       generateHighQualityLinkPreview: false,
       syncFullHistory: false,
-      // Intervalo de keepalive para mantener conexión estable
-      keepAliveIntervalMs: 30000,
+      // Intervalo de keepalive para mantener conexión estable - REDUCIDO a 15s
+      keepAliveIntervalMs: 15000,
+      // Timeouts más generosos para conexiones inestables
+      connectTimeoutMs: 60000,
+      defaultQueryTimeoutMs: 60000,
+      // Reintentar automáticamente en errores de red
+      retryRequestDelayMs: 500,
+      maxMsgRetryCount: 3,
     });
 
     sock.ev.on("creds.update", saveCreds);
 
-    // Marcar números como verificados cuando recibimos mensajes de ellos
-    sock.ev.on("messages.upsert", ({ messages }) => {
+    // Procesar mensajes recibidos y sincronizar con la base de datos
+    sock.ev.on("messages.upsert", async ({ messages }) => {
       for (const msg of messages) {
         if (msg.key?.remoteJid && !msg.key?.remoteJid?.endsWith("@g.us")) {
-          const remoteJid = msg.key.remoteJid;
+          let remoteJid = msg.key.remoteJid;
 
-          // Manejar JIDs LID (Linked Identity)
+          // Manejar JIDs LID (Linked Identity): intentar resolver el número real.
+          // Si no se puede resolver, recién ahí se descarta el mensaje.
           if (remoteJid.endsWith("@lid")) {
-            markNumberAsVerified(remoteJid);
-            console.log(`🔗 [WhatsApp] Mensaje recibido de LID: ${remoteJid}`);
-            continue;
+            let resolvedJid = null;
+
+            // 1) Baileys suele traer el PN real en remoteJidAlt (sin costo, síncrono)
+            const altJid = msg.key.remoteJidAlt;
+            if (
+              typeof altJid === "string" &&
+              altJid.endsWith("@s.whatsapp.net")
+            ) {
+              resolvedJid = altJid;
+            }
+
+            // 2) Reversa LID -> PN usando el signalRepository de Baileys
+            if (!resolvedJid) {
+              try {
+                if (sock?.signalRepository?.lidMapping?.getPNForLID) {
+                  const pnJid =
+                    await sock.signalRepository.lidMapping.getPNForLID(
+                      remoteJid,
+                    );
+                  if (pnJid) {
+                    resolvedJid = pnJid;
+                  }
+                }
+              } catch (e) {
+                console.log(
+                  `ℹ️ [WhatsApp] No se pudo resolver LID ${remoteJid}: ${e.message}`,
+                );
+              }
+            }
+
+            if (!resolvedJid) {
+              console.log(
+                `⚠️ [WhatsApp] LID sin resolver, mensaje descartado: ${remoteJid}`,
+              );
+              continue;
+            }
+
+            // getPNForLID puede devolver el JID con sufijo de dispositivo
+            // (573001234567:12@s.whatsapp.net) y whatsappSync.extractPhoneFromJid
+            // NO lo elimina: sin esto el mensaje se guardaría con ":12" en sender_phone.
+            resolvedJid = resolvedJid.replace(/:\d+@/, "@");
+            console.log(
+              `🔗 [WhatsApp] LID ${remoteJid} resuelto a ${resolvedJid}`,
+            );
+
+            markNumberAsVerified(resolvedJid);
+            msg.key.remoteJid = resolvedJid; // para que processIncomingWhatsAppMessage reciba el número real
+            remoteJid = resolvedJid; // el resto del bloque (phone, etc.) también ve el número real
           }
 
           // Manejar JIDs PN clásicos (@s.whatsapp.net)
@@ -254,25 +402,148 @@ async function initWhatsApp() {
           if (phone && /^\d+$/.test(phone)) {
             markNumberAsVerified(phone);
           }
+
+          // Guardar mensaje y contacto en la base de datos
+          try {
+            // Obtener el número del usuario propietario de la sesión WhatsApp
+            // Esto se puede obtener de las credenciales o de una variable global
+            const userPhone = await getCurrentUserPhone();
+            if (userPhone) {
+              await processIncomingWhatsAppMessage(msg, sock, userPhone);
+            } else {
+              console.log(
+                "⚠️ [WhatsApp] No se pudo determinar el número del usuario para guardar mensajes",
+              );
+            }
+          } catch (error) {
+            console.error(
+              "❌ [WhatsApp] Error procesando mensaje recibido:",
+              error.message,
+            );
+          }
         }
       }
     });
 
-    sock.ev.on("connection.update", (update) => {
-      const { connection, lastDisconnect, qr } = update;
+    // Sincronizar estado de lectura cuando se leen mensajes en WhatsApp
+    sock.ev.on("messages.update", async (updates) => {
+      try {
+        const userPhone = await getCurrentUserPhone();
+        if (!userPhone) return;
 
-      if (qr) {
+        for (const { key, update } of updates) {
+          // Solo procesar actualizaciones de estado de lectura
+          if (update.status === 4 || update.status === 3) {
+            // READ o DELIVERY_ACK
+            const remoteJid = key.remoteJid;
+
+            // Ignorar mensajes de grupo
+            if (remoteJid?.endsWith("@g.us")) continue;
+
+            // Marcar mensaje como leído en la base de datos
+            const senderPhone = remoteJid
+              ?.replace("@s.whatsapp.net", "")
+              ?.replace("@lid", "");
+            if (senderPhone && key.id) {
+              try {
+                await pool.execute(
+                  "UPDATE Messages SET is_read = 1 WHERE sender_phone = ? AND receiver_phone = ? AND client_message_id = ?",
+                  [senderPhone, userPhone, key.id],
+                );
+
+                // Notificar al frontend sobre el cambio de estado
+                if (io) {
+                  io.to(userPhone).emit("message_status_update", {
+                    messageId: key.id,
+                    senderPhone,
+                    status: update.status,
+                    isRead: update.status === 4,
+                  });
+                }
+              } catch (dbError) {
+                console.log(
+                  `ℹ️ [WhatsApp] No se pudo actualizar estado del mensaje: ${dbError.message}`,
+                );
+              }
+            }
+          }
+        }
+      } catch (error) {
+        console.error(
+          "❌ [WhatsApp] Error sincronizando estados de lectura:",
+          error.message,
+        );
+      }
+    });
+
+    sock.ev.on("connection.update", async (update) => {
+      const { connection, lastDisconnect, qr, isNewLogin } = update;
+
+      // Log detallado de cada actualización de conexión
+      console.log(`🔄 [WhatsApp] Connection update:`, {
+        connection,
+        hasQr: !!qr,
+        isNewLogin,
+        lastDisconnectError: lastDisconnect?.error?.message,
+        lastDisconnectCode: lastDisconnect?.error?.output?.statusCode,
+      });
+
+      if (qr && !pairingMode) {
         qrCode = qr;
         connectionStatus = "waiting_qr";
         reconnectAttempts = 0; // Reset al recibir QR
+        lastDisconnectReason = null;
+        lastDisconnectCode = null;
         console.log("\n📱 Escanea el QR code con tu WhatsApp:\n");
+
+        // Emitir QR al frontend si hay socket.io
+        if (io) {
+          io.emit("whatsapp_qr", { qr: qrCode });
+        }
+      }
+
+      // Pedir el código cuando llega el QR en modo pairing (una sola vez)
+      if (qr && pairingMode && !pairingRequested) {
+        pairingRequested = true;
+        try {
+          const code = await sock.requestPairingCode(
+            pairingPhone.replace("+", ""),
+          );
+          pairingCode = code;
+          pairingDone = true;
+          qrCode = null;
+          connectionStatus = "waiting_pairing_code";
+          console.log(`🔑 [WhatsApp] Código generado: ${pairingCode}`);
+          if (io) {
+            io.emit("whatsapp_pairing_code", { pairingCode });
+          }
+        } catch (error) {
+          pairingRequested = false;
+          pairingMode = false;
+          connectionStatus = "disconnected";
+          console.error(
+            `❌ [WhatsApp] No se pudo generar el código: ${error.message}`,
+          );
+          if (io) {
+            io.emit("whatsapp_error", {
+              code: "PAIRING_ERROR",
+              message: `No se pudo generar el código: ${error.message}`,
+            });
+          }
+        }
       }
 
       if (connection === "close") {
         const statusCode = new Boom(lastDisconnect?.error)?.output?.statusCode;
+        const reason = DisconnectReason[statusCode] || statusCode;
+        const errorMsg =
+          lastDisconnect?.error?.message || "Sin mensaje de error";
+
+        lastDisconnectReason = reason;
+        lastDisconnectCode = statusCode;
 
         console.log(
-          `❌ Conexión cerrada. Razón: ${DisconnectReason[statusCode] || statusCode}`,
+          `❌ [WhatsApp] Conexión cerrada. Código: ${statusCode} (${reason}). Error: ${errorMsg}`,
         );
 
         connectionStatus = "disconnected";
@@ -284,31 +555,118 @@ async function initWhatsApp() {
         // No reconectar automáticamente, solo informar
         if (statusCode === DisconnectReason.connectionReplaced) {
           console.log(
-            "⚠️ Otra instancia de WhatsApp ya está conectada con estas credenciales.",
+            "⚠️ [WhatsApp] Otra instancia de WhatsApp ya está conectada con estas credenciales.",
           );
-          console.log("   Cierra la otra sesión y vuelve a escanear el QR.");
+          console.log(
+            "   Cierra la otra sesión (Dispositivos vinculados en WhatsApp) y vuelve a escanear el QR.",
+          );
+
+          if (io) {
+            io.emit("whatsapp_error", {
+              code: "CONNECTION_REPLACED",
+              message:
+                "Otra sesión de WhatsApp está activa. Cierra la sesión anterior desde tu teléfono.",
+            });
+          }
           return;
         }
 
         // loggedOut: sesión cerrada, necesita nuevo QR
         if (statusCode === DisconnectReason.loggedOut) {
-          console.log("🔑 Sesión cerrada. Necesitas escanear el QR de nuevo.");
+          console.log(
+            "🔑 [WhatsApp] Sesión cerrada (loggedOut). Necesitas escanear el QR de nuevo.",
+          );
+
+          if (io) {
+            io.emit("whatsapp_error", {
+              code: "LOGGED_OUT",
+              message: "Sesión expirada. Escanea el QR nuevamente.",
+            });
+          }
           return;
         }
 
+        // restartRequired (515) - normal tras vincular por código
+        if (statusCode === DisconnectReason.restartRequired) {
+          console.log(
+            "🔁 [WhatsApp] Reinicio requerido tras vincular, reconectando...",
+          );
+          pairingMode = false;
+          pairingRequested = false;
+          pairingCode = null;
+          connecting = false;
+          connectionStatus = "connecting";
+          if (io) {
+            io.emit("whatsapp_status", { status: "connecting" });
+          }
+          reconnectTimer = setTimeout(() => initWhatsApp(), 1500);
+          return;
+        }
+
+        // Si estaba en modo pairing y se cerró sin 515, el código expiró
+        if (pairingMode && !pairingDone) {
+          console.log(
+            "⌛ [WhatsApp] Código expirado o socket cerrado sin vincular.",
+          );
+          pairingMode = false;
+          pairingRequested = false;
+          pairingCode = null;
+          connectionStatus = "disconnected";
+          if (io) {
+            io.emit("whatsapp_error", {
+              code: "PAIRING_EXPIRED",
+              message: "El código expiró. Genera uno nuevo.",
+            });
+          }
+          return;
+        }
+
+        // Si el vinculamiento fue exitoso (pairingDone), salir del modo pairing
+        if (pairingMode && pairingDone) {
+          pairingMode = false;
+          pairingRequested = false;
+          pairingCode = null;
+          pairingDone = false;
+        }
+
+        // Timed out / connection lost - estos SÍ deben reconectar
+        const shouldReconnect =
+          [
+            DisconnectReason.connectionLost,
+            DisconnectReason.connectionClosed,
+            DisconnectReason.timedOut,
+            DisconnectReason.restartsRequired,
+          ].includes(statusCode) || statusCode === undefined;
+
         // Otros errores: reconectar con backoff exponencial
-        if (reconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
+        if (shouldReconnect && reconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
           const delay = getReconnectDelay(reconnectAttempts);
           console.log(
-            `🔄 Reconectando en ${delay / 1000}s (intento ${reconnectAttempts + 1}/${MAX_RECONNECT_ATTEMPTS})...`,
+            `🔄 [WhatsApp] Reconectando en ${(delay / 1000).toFixed(1)}s (intento ${reconnectAttempts + 1}/${MAX_RECONNECT_ATTEMPTS})...`,
           );
           reconnectAttempts++;
           clearTimeout(reconnectTimer);
           reconnectTimer = setTimeout(() => initWhatsApp(), delay);
-        } else {
+
+          if (io) {
+            io.emit("whatsapp_reconnecting", {
+              attempt: reconnectAttempts,
+              maxAttempts: MAX_RECONNECT_ATTEMPTS,
+              delay: delay,
+            });
+          }
+        } else if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
           console.log(
-            "❌ Máximo de intentos de reconexión alcanzado. Espera un momento o reinicia el servidor.",
+            "❌ [WhatsApp] Máximo de intentos de reconexión alcanzado. Espera un momento o reinicia el servidor.",
           );
+
+          if (io) {
+            io.emit("whatsapp_error", {
+              code: "MAX_RETRIES",
+              message:
+                "Máximos intentos de reconexión alcanzados. Reinicia el servidor.",
+            });
+          }
         }
       }
 
@@ -317,13 +675,43 @@ async function initWhatsApp() {
         qrCode = null;
         connecting = false;
         reconnectAttempts = 0;
-        console.log("✅ WhatsApp conectado correctamente");
+        lastDisconnectReason = null;
+        lastDisconnectCode = null;
+        pairingMode = false;
+        pairingRequested = false;
+        pairingCode = null;
+        pairingDone = false;
+        console.log("✅ [WhatsApp] Conectado correctamente");
+
+        // Establecer el número del usuario actual cuando se conecta
+        try {
+          const userPhone = await getCurrentUserPhone();
+          if (userPhone) {
+            console.log(
+              `📱 [WhatsApp] Sesión activa para número: ${userPhone}`,
+            );
+          }
+        } catch (error) {
+          console.error(
+            "❌ [WhatsApp] Error obteniendo número del usuario:",
+            error.message,
+          );
+        }
+
+        if (io) {
+          io.emit("whatsapp_connected", { phone: await getCurrentUserPhone() });
+        }
+      }
+
+      // Manejar nuevo login (útil para detectar cuando se vincula un nuevo dispositivo)
+      if (isNewLogin) {
+        console.log("🔑 [WhatsApp] Nuevo login detectado - sesión fresca");
       }
     });
 
     return sock;
   } catch (err) {
-    console.error("❌ Error iniciando WhatsApp:", err);
+    console.error("❌ [WhatsApp] Error iniciando WhatsApp:", err);
     connecting = false;
     throw err;
   }
@@ -347,40 +735,141 @@ function getConnectionStatus() {
  */
 function setSocketIO(socketIO) {
   io = socketIO;
+  // whatsappSync.js notifica mensajes con `global.io`; sin esta asignación el
+  // emit nunca se ejecutaba (y `new_whatsapp_message` era código muerto).
+  global.io = socketIO;
+}
+
+function getPairingCode() {
+  return pairingCode;
 }
 
 /**
- * Espera el status de un mensaje por keyId.
- * @param {string} keyId - ID del mensaje
- * @param {number} timeoutMs - Timeout en ms
- * @returns {Promise<number>} status (0=ERROR, 1=PENDING, 2=SERVER_ACK, 3=DELIVERY_ACK, 4=READ)
+ * Genera un código de vinculación (pairing code) para la sesión central.
+ * @param {string} phone - Número E.164 con código de país (ej: +573001234567)
+ * @returns {Promise<string>} Código de vinculación
  */
-function waitForStatus(keyId, timeoutMs = 5000) {
-  return new Promise((resolve) => {
-    let resolved = false;
-    const handler = (updates) => {
-      for (const { key, update: msgUpdate } of updates) {
-        if (key?.id === keyId && msgUpdate.status !== undefined && !resolved) {
-          resolved = true;
-          sock?.ev?.off("messages.update", handler);
-          resolve(msgUpdate.status);
-        }
+async function requestCentralPairingCode(phone) {
+  if (connectionStatus === "connected") {
+    throw new Error("WhatsApp ya está conectado.");
+  }
+  if (!phone || typeof phone !== "string" || !phone.trim().startsWith("+")) {
+    throw new Error(
+      "El teléfono debe incluir un código de país válido (ej: +573001234567).",
+    );
+  }
+
+  pairingPhone = phone.trim();
+
+  // Si ya hay un socket vivo esperando código, pedir uno nuevo al mismo
+  if (connectionStatus === "waiting_pairing_code" && sock && pairingRequested) {
+    try {
+      const fresh = await sock.requestPairingCode(
+        pairingPhone.replace("+", ""),
+      );
+      if (fresh) {
+        pairingCode = fresh;
+        pairingDone = true;
+        if (io) io.emit("whatsapp_pairing_code", { pairingCode });
+        console.log(`🔁 [WhatsApp] Código renovado: ${pairingCode}`);
+        return fresh;
       }
-    };
-    sock.ev.on("messages.update", handler);
-    setTimeout(() => {
-      if (!resolved) {
-        resolved = true;
-        sock?.ev?.off("messages.update", handler);
-        resolve(0); // ERROR si no llega status
-      }
-    }, timeoutMs);
-  });
+    } catch (err) {
+      console.log(`ℹ️ [WhatsApp] Renovación directa falló: ${err.message}`);
+    }
+  }
+
+  // Cerrar sesión anterior y empezar de cero en modo pairing
+  clearTimeout(reconnectTimer);
+  reconnectTimer = null;
+  reconnectAttempts = 0;
+  if (sock) {
+    try {
+      await sock.logout();
+    } catch {
+      /* socket ya cerrado */
+    }
+    sock = null;
+  }
+  // Limpiar credenciales para forzar sesión nueva
+  try {
+    const { clearAuth } = await useMySQLAuthState();
+    await clearAuth();
+  } catch (err) {
+    console.error("Error limpiando auth para pairing:", err.message);
+  }
+
+  pairingMode = true;
+  pairingRequested = false;
+  pairingDone = false;
+  pairingCode = null;
+  qrCode = null;
+  connectionStatus = "connecting";
+  connecting = false;
+
+  await initWhatsApp();
+
+  // Esperar a que llegue el código (máx 15s)
+  const deadline = Date.now() + 15000;
+  while (!pairingCode && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  if (!pairingCode) {
+    throw new Error("WhatsApp no respondió a tiempo. Intenta de nuevo.");
+  }
+  return pairingCode;
+}
+
+/**
+ * Fuerza la reconexión de la sesión central (para regenerar QR).
+ * @returns {Promise<object>} Estado resultante
+ */
+async function forceCentralConnect() {
+  clearTimeout(reconnectTimer);
+  reconnectTimer = null;
+  reconnectAttempts = 0;
+  pairingMode = false;
+  pairingRequested = false;
+  pairingDone = false;
+  pairingCode = null;
+
+  if (sock) {
+    try {
+      await sock.logout();
+    } catch {
+      /* ya cerrado */
+    }
+    sock = null;
+  }
+  try {
+    const { clearAuth } = await useMySQLAuthState();
+    await clearAuth();
+  } catch (err) {
+    console.error("Error limpiando auth en forceConnect:", err.message);
+  }
+
+  qrCode = null;
+  connectionStatus = "connecting";
+  connecting = false;
+
+  await initWhatsApp();
+
+  // Esperar a que aparezca el QR (máx 15s)
+  const deadline = Date.now() + 15000;
+  while (
+    !qrCode &&
+    Date.now() < deadline &&
+    connectionStatus === "connecting"
+  ) {
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  return { status: connectionStatus, qr: qrCode };
 }
 
 /**
  * Envía mensaje con reintento automático.
- * Si el primer intento da ERROR (status 0), reintenta después de 2s.
+ * Solo reintenta ante un rechazo explícito; un timeout es ambiguo y no se
+ * reintenta para evitar que el destinatario reciba el mismo mensaje dos veces.
  * @param {string} jid - JID del destinatario
  * @param {string} message - Texto del mensaje
  * @param {number} maxRetries - Máximo de reintentos
@@ -388,15 +877,28 @@ function waitForStatus(keyId, timeoutMs = 5000) {
  */
 async function sendWithRetry(jid, message, maxRetries = 2) {
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    const result = await sock.sendMessage(jid, { text: message });
-    const status = await waitForStatus(result.key.id, 5000);
+    const { result, status } = await sendAndWaitForMessageAck(
+      sock,
+      jid,
+      message,
+    );
 
-    if (status !== 0) {
+    if (status >= 3) {
       return { result, finalStatus: status };
     }
 
+    if (status !== 0) {
+      throw new Error(
+        status === 2
+          ? "WhatsApp aceptó el mensaje, pero no confirmó su entrega al destinatario. No se reintentó para evitar duplicados."
+          : status === 1
+            ? "WhatsApp dejó el mensaje pendiente y no confirmó su recepción. No se reintentó para evitar duplicados."
+            : "No se recibió confirmación de WhatsApp. El resultado es incierto y no se reintentó para evitar duplicados.",
+      );
+    }
+
     console.log(
-      `⚠️ [WhatsApp] Intento ${attempt + 1} falló (ERROR), reintentando...`,
+      `⚠️ [WhatsApp] Intento ${attempt + 1} rechazado explícitamente (ERROR), reintentando...`,
     );
     await sleep(2000);
   }
@@ -405,8 +907,8 @@ async function sendWithRetry(jid, message, maxRetries = 2) {
 
 const MESSAGE_STATUS = {
   1: "pendiente (PENDING)",
-  2: "recibido por tu teléfono (SERVER_ACK) ✅",
-  3: "entregado al destinatario (DELIVERY_ACK) ✅",
+  2: "aceptado por los servidores de WhatsApp (SERVER_ACK; entrega pendiente)",
+  3: "entregado al dispositivo del destinatario (DELIVERY_ACK) ✅",
   4: "leído (READ)",
 };
 
@@ -417,7 +919,12 @@ const MESSAGE_STATUS = {
  * @param {string} message - Texto del mensaje
  * @param {string} [senderPhone] - Número del remitente (para emitir estado)
  */
-async function sendWhatsAppMessage(phone, message, senderPhone = null, isOTP = false) {
+async function sendWhatsAppMessage(
+  phone,
+  message,
+  senderPhone = null,
+  isOTP = false,
+) {
   if (!sock || connectionStatus !== "connected") {
     throw new Error("WhatsApp no está conectado");
   }
@@ -572,6 +1079,11 @@ async function logoutWhatsApp() {
   connectionStatus = "disconnected";
   qrCode = null;
   connecting = false;
+  pairingMode = false;
+  pairingRequested = false;
+  pairingDone = false;
+  pairingCode = null;
+  pairingPhone = null;
 
   try {
     const { clearAuth } = await useMySQLAuthState();
@@ -608,4 +1120,8 @@ export {
   getQueueStatus,
   setSocketIO,
   markNumberAsVerified,
+  setCurrentUserPhone,
+  getPairingCode,
+  requestCentralPairingCode,
+  forceCentralConnect,
 };

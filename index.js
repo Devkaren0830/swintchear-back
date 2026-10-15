@@ -24,6 +24,10 @@ const ORIGINS = [
   // Vite during local development.
   "http://localhost:5173",
   "http://127.0.0.1:5173",
+  "http://localhost:5174",
+  "http://127.0.0.1:5174",
+  "http://localhost:5175",
+  "http://127.0.0.1:5175",
   // Capacitor Android uses capacitor://localhost or https://localhost
   // depending on the WebView/runtime version. Keep both explicit.
   "capacitor://localhost",
@@ -34,8 +38,18 @@ const ORIGINS = [
   "https://swintchear-front.vercel.app",
 ];
 
-if (process.env.FRONTEND_URL) {
-  ORIGINS.push(process.env.FRONTEND_URL);
+for (const frontendUrls of [
+  process.env.FRONTEND_URL,
+  process.env.ADMIN_FRONTEND_URL,
+]) {
+  if (frontendUrls) {
+    ORIGINS.push(
+      ...frontendUrls
+        .split(",")
+        .map((url) => url.trim())
+        .filter(Boolean),
+    );
+  }
 }
 
 app.use(
@@ -90,8 +104,8 @@ const io = new Server(server, {
     methods: ["GET", "POST", "DELETE"],
   },
   maxHttpBufferSize: 1e8, // 100 MB limit for large base64 media uploads
-  pingTimeout: 60000,     // 60s antes de marcar offline (tolerante a móvil)
-  pingInterval: 25000,    // Cada 25s ping/pong
+  pingTimeout: 60000, // 60s antes de marcar offline (tolerante a móvil)
+  pingInterval: 25000, // Cada 25s ping/pong
 });
 
 // Registrar instancia de Socket.io en el módulo de WhatsApp para emitir estados
@@ -107,7 +121,9 @@ await dbReady;
 verifyEmailConnection();
 
 // Inicializar conexión WhatsApp después de preparar la base de datos
-initWhatsApp().catch((err) => console.error("❌ Error iniciando WhatsApp:", err));
+initWhatsApp().catch((err) =>
+  console.error("❌ Error iniciando WhatsApp:", err),
+);
 
 server.listen(PORT, "0.0.0.0", () => {
   console.log(`
