@@ -36,6 +36,7 @@ const ORIGINS = [
   // Capacitor iOS, kept for future mobile builds.
   "ionic://localhost",
   "https://swintchear-front.vercel.app",
+  "https://swintchear-admin.vercel.app",
 ];
 
 for (const frontendUrls of [
