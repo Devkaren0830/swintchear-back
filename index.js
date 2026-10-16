@@ -38,6 +38,7 @@ const ORIGINS = [
   "https://swintchear-front.vercel.app",
   "https://swintchear-admin.vercel.app",
 ];
+//peperoni
 
 for (const frontendUrls of [
   process.env.FRONTEND_URL,
