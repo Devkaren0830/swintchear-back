@@ -90,11 +90,13 @@ describe("WhatsApp delivery outbox", () => {
   let outboxStatus;
   let deliveryRow;
   let providerMessageId;
+  let contactIsBlocked;
 
   beforeEach(() => {
     vi.clearAllMocks();
     outboxStatus = "not_required";
     providerMessageId = null;
+    contactIsBlocked = false;
     deliveryRow = {
       id: 41,
       sender_phone: SENDER_PHONE,
@@ -107,6 +109,9 @@ describe("WhatsApp delivery outbox", () => {
     };
     decodeTokenMock.mockReturnValue({ id: 12, phone: SENDER_PHONE });
     executeMock.mockImplementation(async (sql, params) => {
+      if (sql.includes("FROM UserBlocks")) {
+        return [contactIsBlocked ? [{ id: 1 }] : []];
+      }
       if (sql.includes("SELECT group_id FROM GroupMembers")) return [[]];
       if (sql.includes("INSERT INTO Messages")) {
         outboxStatus = params[8];
@@ -183,6 +188,21 @@ describe("WhatsApp delivery outbox", () => {
         whatsappDeliveryStatus: "sent",
       }),
     );
+  });
+
+  it("does not send messages to a user blocked by either account", async () => {
+    const { socket } = await setup();
+    contactIsBlocked = true;
+
+    await sendFirstMessage(socket);
+
+    expect(executeMock).not.toHaveBeenCalledWith(
+      expect.stringContaining("INSERT INTO Messages"),
+      expect.anything(),
+    );
+    expect(socket.emit).toHaveBeenCalledWith("message_error", {
+      error: "No puedes enviar mensajes a este contacto.",
+    });
   });
 
   it("persists an image and delivers its uploaded URL to WhatsApp", async () => {

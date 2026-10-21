@@ -388,16 +388,33 @@ router.post("/admin/login", async (req, res) => {
 router.get("/admin/dashboard-summary", checkAdminToken, async (req, res) => {
   try {
     const [[users]] = await pool.execute(
-      "SELECT COUNT(*) AS total, SUM(account_status = 'active') AS active FROM Users",
+      `SELECT COUNT(*) AS total,
+              SUM(account_status = 'active') AS active,
+              SUM(account_status = 'blocked') AS blocked
+       FROM Users`,
     );
     const [[messages]] = await pool.execute(
       "SELECT COUNT(*) AS total FROM Messages",
+    );
+    const [[reports]] = await pool.execute(
+      `SELECT COUNT(DISTINCT reported_user_id) AS accounts,
+              COUNT(*) AS total
+       FROM (
+         SELECT reported_user_id FROM AdminUserReports
+         UNION ALL
+         SELECT reported_user_id FROM UserReports
+       ) all_reports`,
     );
     return res.json({
       success: true,
       users: {
         total: Number(users.total || 0),
         active: Number(users.active || 0),
+        blocked: Number(users.blocked || 0),
+      },
+      reports: {
+        accounts: Number(reports.accounts || 0),
+        total: Number(reports.total || 0),
       },
       messages: { total: Number(messages.total || 0) },
       server: { uptime: process.uptime() },
@@ -414,9 +431,30 @@ router.get("/admin/dashboard-summary", checkAdminToken, async (req, res) => {
 router.get("/admin/users", checkAdminToken, async (req, res) => {
   try {
     const [users] = await pool.execute(
-      `SELECT id, phone, name, account_status, created_at, last_seen
-       FROM Users
-       ORDER BY created_at DESC`,
+      `SELECT u.id, u.phone, u.name, u.account_status, u.block_reason,
+              u.created_at, u.last_seen,
+             COUNT(DISTINCT admin_reports.id) + COUNT(DISTINCT user_reports.id) AS report_count,
+             (SELECT latest_report.reason
+              FROM (
+                SELECT reported_user_id,
+                       CONVERT(reason USING utf8mb4) COLLATE utf8mb4_unicode_ci AS reason,
+                       created_at
+                FROM AdminUserReports
+                UNION ALL
+                SELECT reported_user_id,
+                       CONVERT(reason USING utf8mb4) COLLATE utf8mb4_unicode_ci AS reason,
+                       created_at
+                FROM UserReports
+              ) latest_report
+              WHERE latest_report.reported_user_id = u.id
+              ORDER BY latest_report.created_at DESC
+              LIMIT 1) AS latest_report_reason
+       FROM Users u
+       LEFT JOIN AdminUserReports admin_reports ON admin_reports.reported_user_id = u.id
+       LEFT JOIN UserReports user_reports ON user_reports.reported_user_id = u.id
+       GROUP BY u.id, u.phone, u.name, u.account_status, u.block_reason,
+                u.created_at, u.last_seen
+       ORDER BY u.created_at DESC`,
     );
     return res.json({ success: true, users });
   } catch (error) {
@@ -431,6 +469,7 @@ router.get("/admin/users", checkAdminToken, async (req, res) => {
 router.patch("/admin/users/:id/status", checkAdminToken, async (req, res) => {
   const userId = Number(req.params.id);
   const { status } = req.body;
+  const reason = typeof req.body.reason === "string" ? req.body.reason.trim() : "";
   if (!Number.isSafeInteger(userId) || userId < 1) {
     return res.status(400).json({ success: false, message: "ID inválido." });
   }
@@ -440,11 +479,20 @@ router.patch("/admin/users/:id/status", checkAdminToken, async (req, res) => {
       message: "El estado debe ser activo o bloqueado.",
     });
   }
+  if (status === "blocked" && (reason.length < 3 || reason.length > 500)) {
+    return res.status(400).json({
+      success: false,
+      message: "Indica el motivo del bloqueo (3 a 500 caracteres).",
+    });
+  }
 
   try {
     const [result] = await pool.execute(
-      "UPDATE Users SET account_status = ? WHERE id = ?",
-      [status, userId],
+      `UPDATE Users
+       SET account_status = ?,
+           block_reason = CASE WHEN ? = 'blocked' THEN ? ELSE NULL END
+       WHERE id = ?`,
+      [status, status, status === "blocked" ? reason : null, userId],
     );
     if (result.affectedRows === 0) {
       return res.status(404).json({
@@ -458,6 +506,42 @@ router.patch("/admin/users/:id/status", checkAdminToken, async (req, res) => {
     return res.status(500).json({
       success: false,
       message: "No se pudo actualizar el estado del usuario.",
+    });
+  }
+});
+
+router.post("/admin/users/:id/reports", checkAdminToken, async (req, res) => {
+  const userId = Number(req.params.id);
+  const reason = typeof req.body.reason === "string" ? req.body.reason.trim() : "";
+  if (!Number.isSafeInteger(userId) || userId < 1) {
+    return res.status(400).json({ success: false, message: "ID inválido." });
+  }
+  if (reason.length < 3 || reason.length > 500) {
+    return res.status(400).json({
+      success: false,
+      message: "Indica el motivo del reporte (3 a 500 caracteres).",
+    });
+  }
+
+  try {
+    const [users] = await pool.execute("SELECT id FROM Users WHERE id = ?", [userId]);
+    if (users.length === 0) {
+      return res.status(404).json({
+        success: false,
+        message: "No se encontró el usuario.",
+      });
+    }
+    await pool.execute(
+      `INSERT INTO AdminUserReports (reported_user_id, reported_by_admin_id, reason)
+       VALUES (?, ?, ?)`,
+      [userId, req.admin.id, reason],
+    );
+    return res.status(201).json({ success: true });
+  } catch (error) {
+    console.error("No se pudo registrar el reporte administrativo:", error);
+    return res.status(500).json({
+      success: false,
+      message: "No se pudo registrar el reporte.",
     });
   }
 });
@@ -502,6 +586,59 @@ router.put("/admin/password", checkAdminToken, async (req, res) => {
     return res.status(500).json({
       success: false,
       message: "No se pudo cambiar la contraseña.",
+    });
+  }
+});
+
+router.put("/admin/username", checkAdminToken, async (req, res) => {
+  const { currentPassword, newUsername } = req.body;
+  const username = typeof newUsername === "string" ? newUsername.trim() : "";
+  if (
+    typeof currentPassword !== "string" ||
+    username.length === 0 ||
+    username.length > 50
+  ) {
+    return res.status(400).json({
+      success: false,
+      message: "El usuario debe tener entre 1 y 50 caracteres.",
+    });
+  }
+
+  try {
+    const [admins] = await pool.execute(
+      "SELECT username, password FROM Admins WHERE id = ? AND username = ?",
+      [req.admin.id, req.admin.username],
+    );
+    if (
+      admins.length === 0 ||
+      !(await bcrypt.compare(currentPassword, admins[0].password))
+    ) {
+      return res.status(401).json({
+        success: false,
+        message: "La contraseña actual no es correcta.",
+      });
+    }
+
+    await pool.execute("UPDATE Admins SET username = ? WHERE id = ?", [
+      username,
+      req.admin.id,
+    ]);
+    return res.json({
+      success: true,
+      username,
+      token: generateAdminToken({ id: req.admin.id, username }),
+    });
+  } catch (error) {
+    if (error.code === "ER_DUP_ENTRY") {
+      return res.status(409).json({
+        success: false,
+        message: "Ese nombre de usuario ya está en uso.",
+      });
+    }
+    console.error("No se pudo cambiar el usuario administrativo:", error);
+    return res.status(500).json({
+      success: false,
+      message: "No se pudo cambiar el usuario.",
     });
   }
 });
@@ -887,6 +1024,15 @@ router.post("/contacts/check", checkToken, (req, res) =>
 router.post("/contacts", checkToken, (req, res) => svc.saveContact(req, res));
 router.delete("/contacts", checkToken, (req, res) =>
   svc.deleteContact(req, res),
+);
+router.patch("/contacts/:phone/block", checkToken, (req, res) =>
+  svc.updateContactBlock(req, res),
+);
+router.delete("/contacts/:phone/block", checkToken, (req, res) =>
+  svc.removeContactBlock(req, res),
+);
+router.post("/contacts/:phone/reports", checkToken, (req, res) =>
+  svc.reportContact(req, res),
 );
 
 // Respuestas rápidas

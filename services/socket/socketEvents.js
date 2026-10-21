@@ -229,6 +229,31 @@ export function registerSocketEvents(io) {
           socket.emit("message_error", { error: "Identidad no válida" });
           return;
         }
+        let blockedContacts;
+        try {
+          [blockedContacts] = await pool.execute(
+            `SELECT id
+             FROM UserBlocks
+             WHERE (blocker_user_id = ?
+                    AND blocked_user_id = (SELECT id FROM Users WHERE phone = ?))
+                OR (blocked_user_id = ?
+                    AND blocker_user_id = (SELECT id FROM Users WHERE phone = ?))
+             LIMIT 1`,
+            [socket.user.id, receiverPhone, socket.user.id, receiverPhone],
+          );
+        } catch (error) {
+          console.error("No se pudo verificar el bloqueo del contacto:", error);
+          socket.emit("message_error", {
+            error: "No se pudo enviar el mensaje. Intenta de nuevo.",
+          });
+          return;
+        }
+        if (blockedContacts.length > 0) {
+          socket.emit("message_error", {
+            error: "No puedes enviar mensajes a este contacto.",
+          });
+          return;
+        }
         const validTypes = ["audio", "image", "video", "file"];
         const msgType = validTypes.includes(type) ? type : "text";
         const msgText = msgType === "text" ? (text ?? "").trim() : (text ?? "").trim();

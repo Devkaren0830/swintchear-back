@@ -390,6 +390,8 @@ class WhatsAppService {
           c.workspace,
           u.account_status,
           u.last_seen,
+          (blocks.id IS NOT NULL) AS is_blocked_by_me,
+          (reports.id IS NOT NULL) AS has_reported,
           m.text AS last_message,
           m.type AS last_message_type,
           m.created_at AS last_message_time,
@@ -399,6 +401,10 @@ class WhatsAppService {
           COALESCE(unread.cnt, 0) AS unread_count
         FROM Users u
         LEFT JOIN Contacts c ON c.user_phone = ? AND c.contact_phone = u.phone
+        LEFT JOIN UserBlocks blocks
+          ON blocks.blocker_user_id = ? AND blocks.blocked_user_id = u.id
+        LEFT JOIN UserReports reports
+          ON reports.reporter_user_id = ? AND reports.reported_user_id = u.id
         LEFT JOIN (
           SELECT 
             CASE 
@@ -421,6 +427,8 @@ class WhatsAppService {
       `;
       const [rows] = await pool.execute(query, [
         currentUserPhone,
+        req.user.id,
+        req.user.id,
         currentUserPhone,
         currentUserPhone,
         currentUserPhone,
@@ -503,6 +511,7 @@ class WhatsAppService {
         contact: {
           id: user.phone,
           phone: user.phone,
+          accountStatus: user.account_status,
           name:
             user.phone === currentUserPhone
               ? `${displayName} (Tú)`
@@ -542,6 +551,7 @@ class WhatsAppService {
 
       // 1. Asegurar que el contacto existe en la tabla de Users
       const users = await this._db.select("Users", { phone: cleanPhone });
+      const accountStatus = users[0]?.account_status || "pending";
       if (users.length === 0) {
         // Insertar como pendiente
         await this._db.insert("Users", {
@@ -573,6 +583,7 @@ class WhatsAppService {
         contact: {
           id: cleanPhone,
           phone: cleanPhone,
+          accountStatus,
           name:
             cleanPhone === currentUserPhone
               ? `${displayName} (Yo)`
@@ -633,6 +644,135 @@ class WhatsAppService {
       return res.status(500).json({
         success: false,
         message: "Error al eliminar el contacto.",
+      });
+    }
+  }
+
+  async updateContactBlock(req, res) {
+    const targetPhone = typeof req.params.phone === "string"
+      ? req.params.phone.trim()
+      : "";
+    const reason = typeof req.body.reason === "string"
+      ? req.body.reason.trim()
+      : "";
+
+    if (!targetPhone || targetPhone.length > 20) {
+      return res.status(400).json({
+        success: false,
+        message: "No se pudo identificar el contacto.",
+      });
+    }
+    if (reason.length < 3 || reason.length > 500) {
+      return res.status(400).json({
+        success: false,
+        message: "Escribe un motivo de 3 a 500 caracteres.",
+      });
+    }
+
+    try {
+      const [targets] = await pool.execute(
+        "SELECT id FROM Users WHERE phone = ? AND account_status = 'active'",
+        [targetPhone],
+      );
+      const target = targets[0];
+      if (!target || Number(target.id) === Number(req.user.id)) {
+        return res.status(404).json({
+          success: false,
+          message: "No se encontró una cuenta válida para este contacto.",
+        });
+      }
+
+      await pool.execute(
+        `INSERT INTO UserBlocks (blocker_user_id, blocked_user_id, reason)
+         VALUES (?, ?, ?)
+         ON DUPLICATE KEY UPDATE reason = VALUES(reason), created_at = CURRENT_TIMESTAMP`,
+        [req.user.id, target.id, reason],
+      );
+      return res.json({ success: true, isBlockedByMe: true });
+    } catch (error) {
+      console.error("No se pudo bloquear el contacto:", error);
+      return res.status(500).json({
+        success: false,
+        message: "No se pudo completar la acción. Intenta de nuevo.",
+      });
+    }
+  }
+
+  async removeContactBlock(req, res) {
+    const targetPhone = typeof req.params.phone === "string"
+      ? req.params.phone.trim()
+      : "";
+
+    if (!targetPhone || targetPhone.length > 20) {
+      return res.status(400).json({
+        success: false,
+        message: "No se pudo identificar el contacto.",
+      });
+    }
+
+    try {
+      await pool.execute(
+        `DELETE blocks FROM UserBlocks blocks
+         JOIN Users blocked ON blocked.id = blocks.blocked_user_id
+         WHERE blocks.blocker_user_id = ? AND blocked.phone = ?`,
+        [req.user.id, targetPhone],
+      );
+      return res.json({ success: true, isBlockedByMe: false });
+    } catch (error) {
+      console.error("No se pudo desbloquear el contacto:", error);
+      return res.status(500).json({
+        success: false,
+        message: "No se pudo completar la acción. Intenta de nuevo.",
+      });
+    }
+  }
+
+  async reportContact(req, res) {
+    const targetPhone = typeof req.params.phone === "string"
+      ? req.params.phone.trim()
+      : "";
+    const reason = typeof req.body.reason === "string"
+      ? req.body.reason.trim()
+      : "";
+
+    if (!targetPhone || targetPhone.length > 20) {
+      return res.status(400).json({
+        success: false,
+        message: "No se pudo identificar el contacto.",
+      });
+    }
+    if (reason.length < 3 || reason.length > 500) {
+      return res.status(400).json({
+        success: false,
+        message: "Escribe un motivo de 3 a 500 caracteres.",
+      });
+    }
+
+    try {
+      const [targets] = await pool.execute(
+        "SELECT id FROM Users WHERE phone = ? AND account_status = 'active'",
+        [targetPhone],
+      );
+      const target = targets[0];
+      if (!target || Number(target.id) === Number(req.user.id)) {
+        return res.status(404).json({
+          success: false,
+          message: "No se encontró una cuenta válida para este contacto.",
+        });
+      }
+
+      await pool.execute(
+        `INSERT INTO UserReports (reporter_user_id, reported_user_id, reason)
+         VALUES (?, ?, ?)
+         ON DUPLICATE KEY UPDATE reason = VALUES(reason), created_at = CURRENT_TIMESTAMP`,
+        [req.user.id, target.id, reason],
+      );
+      return res.json({ success: true, hasReported: true });
+    } catch (error) {
+      console.error("No se pudo reportar el contacto:", error);
+      return res.status(500).json({
+        success: false,
+        message: "No se pudo completar la acción. Intenta de nuevo.",
       });
     }
   }

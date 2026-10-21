@@ -19,6 +19,11 @@ const app = express();
 const server = createServer(app);
 const PORT = process.env.PORT || 4000;
 
+// Render forwards client IPs through one trusted reverse proxy.
+if (process.env.NODE_ENV === "production") {
+  app.set("trust proxy", 1);
+}
+
 // ── CORS ──────────────────────────────────────────────────────────
 const ORIGINS = [
   // Vite during local development.

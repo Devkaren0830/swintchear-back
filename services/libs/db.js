@@ -61,6 +61,7 @@ const tables = async () => {
     phone VARCHAR(20) NOT NULL UNIQUE,
     otp_code TEXT DEFAULT NULL,
     account_status ENUM('pending', 'active', 'blocked') DEFAULT 'pending',
+    block_reason VARCHAR(500) DEFAULT NULL,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     name VARCHAR(255) DEFAULT NULL,
     profile_pic TEXT DEFAULT NULL,
@@ -78,9 +79,10 @@ const tables = async () => {
     FOREIGN KEY (user_id) REFERENCES Users(id) ON DELETE CASCADE`,
   );
 
-  // Migraciones tolerantes de Users (ignora el error si la columna ya existe)
+  // Migraciones tolerantes de Users.
   const userMigrations = [
     "ALTER TABLE Users ADD COLUMN profile_pic TEXT DEFAULT NULL;",
+    "ALTER TABLE Users ADD COLUMN block_reason VARCHAR(500) DEFAULT NULL;",
     // Método de autenticación de WhatsApp elegido por el usuario: 'code' | 'qr'
     "ALTER TABLE Users ADD COLUMN whatsapp_auth_mode ENUM('code','qr') DEFAULT NULL;",
     // Corregir teléfonos existentes sin prefijo + (E.164 con 10-15 dígitos)
@@ -93,7 +95,9 @@ const tables = async () => {
       conn = await pool.getConnection();
       await conn.query(sql);
     } catch (err) {
-      // Si la columna ya existe, MySQL arrojará un error que ignoramos de manera segura
+      if (err.code !== "ER_DUP_FIELDNAME") {
+        throw err;
+      }
     } finally {
       conn?.release();
     }
@@ -305,30 +309,81 @@ const tables = async () => {
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP`,
   );
 
-  try {
-    conn = await pool.getConnection();
-    const adminUsername = process.env.ADMIN_USERNAME || "admin";
-    const adminPassword = process.env.ADMIN_PASSWORD;
+  await db.peticion(
+    "CREATE_TABLE",
+    "AdminUserReports",
+    `id INT AUTO_INCREMENT PRIMARY KEY,
+    reported_user_id INT NOT NULL,
+    reported_by_admin_id INT NOT NULL,
+    reason VARCHAR(500) NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_admin_user_reports_reported_user (reported_user_id),
+    FOREIGN KEY (reported_user_id) REFERENCES Users(id) ON DELETE CASCADE,
+    FOREIGN KEY (reported_by_admin_id) REFERENCES Admins(id) ON DELETE CASCADE`,
+  );
 
-    if (adminPassword) {
+  await db.peticion(
+    "CREATE_TABLE",
+    "UserBlocks",
+    `id INT AUTO_INCREMENT PRIMARY KEY,
+    blocker_user_id INT NOT NULL,
+    blocked_user_id INT NOT NULL,
+    reason VARCHAR(500) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE KEY unique_user_block (blocker_user_id, blocked_user_id),
+    INDEX idx_user_blocks_blocked_user (blocked_user_id),
+    FOREIGN KEY (blocker_user_id) REFERENCES Users(id) ON DELETE CASCADE,
+    FOREIGN KEY (blocked_user_id) REFERENCES Users(id) ON DELETE CASCADE`,
+  );
+
+  await db.peticion(
+    "CREATE_TABLE",
+    "UserReports",
+    `id INT AUTO_INCREMENT PRIMARY KEY,
+    reporter_user_id INT NOT NULL,
+    reported_user_id INT NOT NULL,
+    reason VARCHAR(500) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE KEY unique_user_report (reporter_user_id, reported_user_id),
+    INDEX idx_user_reports_reported_user (reported_user_id),
+    FOREIGN KEY (reporter_user_id) REFERENCES Users(id) ON DELETE CASCADE,
+    FOREIGN KEY (reported_user_id) REFERENCES Users(id) ON DELETE CASCADE`,
+  );
+
+  conn = await pool.getConnection();
+  try {
+    const adminUsername = process.env.ADMIN_USERNAME?.trim() || "admin";
+    const adminPassword = process.env.ADMIN_PASSWORD;
+    const [admins] = await conn.query(
+      "SELECT COUNT(*) AS adminCount FROM Admins",
+    );
+
+    if (Number(admins[0].adminCount) > 0) {
+      console.log("✅ Administrador existente verificado");
+    } else if (!adminPassword) {
+      console.warn(
+        "⚠️ No se creó el administrador: define ADMIN_PASSWORD en el entorno",
+      );
+    } else {
+      if (adminUsername.length > 50) {
+        throw new Error("ADMIN_USERNAME no puede superar 50 caracteres");
+      }
+
       const hashedPassword = await bcrypt.hash(adminPassword, SALT_ROUNDS);
       await conn.query(
-        `INSERT IGNORE INTO Admins (username, password) VALUES (?, ?)`,
+        "INSERT IGNORE INTO Admins (username, password) VALUES (?, ?)",
         [adminUsername, hashedPassword],
       );
-      console.log(`✅ Administrador ${adminUsername} verificado`);
-    } else {
-      const [rows] = await conn.query("SELECT COUNT(*) as count FROM Admins");
-      if (rows[0].count === 0) {
-        console.warn(
-          "⚠️ No se creó el administrador: define ADMIN_PASSWORD en el entorno",
-        );
+      const [createdAdmins] = await conn.query(
+        "SELECT COUNT(*) AS adminCount FROM Admins",
+      );
+      if (Number(createdAdmins[0].adminCount) === 0) {
+        throw new Error("No se pudo crear el administrador inicial");
       }
+      console.log("✅ Administrador inicial creado desde la configuración");
     }
-  } catch (err) {
-    console.error("Error al crear admin por defecto:", err.message);
   } finally {
-    conn?.release();
+    conn.release();
   }
 
   // Tabla de grupos
