@@ -1,5 +1,10 @@
 import { Router } from "express";
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import {
+  createHash,
+  randomBytes,
+  randomUUID,
+  timingSafeEqual,
+} from "node:crypto";
 import bcrypt from "bcrypt";
 import rateLimit from "express-rate-limit";
 import pool from "../libs/db.js";
@@ -11,6 +16,7 @@ import {
   checkAdminToken,
 } from "../libs/jwt.js";
 import { createAuthRateLimitHandler } from "../libs/authRateLimit.js";
+import { normalizeWhatsAppPairingPhone } from "../libs/whatsappPairingPhone.js";
 import {
   getQR,
   getConnectionStatus,
@@ -64,10 +70,16 @@ const hashSupportToken = (token) =>
   createHash("sha256").update(token).digest("hex");
 
 const validateSupportMessage = (message) =>
-  typeof message === "string" && message.trim().length > 0 && message.trim().length <= 2000;
+  typeof message === "string" &&
+  message.trim().length > 0 &&
+  message.trim().length <= 2000;
 
 async function getPublicSupportTicket(ticketId, token) {
-  if (!/^\d+$/.test(String(ticketId)) || typeof token !== "string" || token.length < 32) {
+  if (
+    !/^\d+$/.test(String(ticketId)) ||
+    typeof token !== "string" ||
+    token.length < 32
+  ) {
     return null;
   }
   const [tickets] = await pool.execute(
@@ -217,7 +229,8 @@ router.post("/support/tickets", supportLimiter, async (req, res) => {
   ) {
     return res.status(400).json({
       success: false,
-      message: "Ingresa un teléfono válido y un mensaje de hasta 2000 caracteres.",
+      message:
+        "Ingresa un teléfono válido y un mensaje de hasta 2000 caracteres.",
     });
   }
 
@@ -230,7 +243,8 @@ router.post("/support/tickets", supportLimiter, async (req, res) => {
     if (users.length === 0 || users[0].account_status !== "blocked") {
       return res.status(403).json({
         success: false,
-        message: "El soporte desde este formulario está disponible para cuentas bloqueadas.",
+        message:
+          "El soporte desde este formulario está disponible para cuentas bloqueadas.",
       });
     }
 
@@ -257,7 +271,10 @@ router.post("/support/tickets", supportLimiter, async (req, res) => {
       try {
         await connection.rollback();
       } catch (rollbackError) {
-        console.error("No se pudo revertir la creación del ticket:", rollbackError);
+        console.error(
+          "No se pudo revertir la creación del ticket:",
+          rollbackError,
+        );
       }
     }
     console.error("No se pudo crear el ticket de soporte:", error);
@@ -270,86 +287,99 @@ router.post("/support/tickets", supportLimiter, async (req, res) => {
   }
 });
 
-router.get("/support/tickets/:id/messages", supportMessageLimiter, async (req, res) => {
-  try {
-    const ticket = await getPublicSupportTicket(
-      req.params.id,
-      req.headers["x-support-token"],
-    );
-    if (!ticket) {
-      return res.status(404).json({
-        success: false,
-        message: "No se encontró la conversación de soporte.",
-      });
-    }
-    const [messages] = await pool.execute(
-      `SELECT id, sender, body, created_at
+router.get(
+  "/support/tickets/:id/messages",
+  supportMessageLimiter,
+  async (req, res) => {
+    try {
+      const ticket = await getPublicSupportTicket(
+        req.params.id,
+        req.headers["x-support-token"],
+      );
+      if (!ticket) {
+        return res.status(404).json({
+          success: false,
+          message: "No se encontró la conversación de soporte.",
+        });
+      }
+      const [messages] = await pool.execute(
+        `SELECT id, sender, body, created_at
        FROM SupportMessages
        WHERE ticket_id = ?
        ORDER BY created_at ASC, id ASC`,
-      [ticket.id],
-    );
-    await pool.execute(
-      `UPDATE SupportTickets
+        [ticket.id],
+      );
+      await pool.execute(
+        `UPDATE SupportTickets
        SET user_read_message_id = GREATEST(
          user_read_message_id,
          COALESCE((SELECT MAX(id) FROM SupportMessages WHERE ticket_id = ? AND sender = 'admin'), 0)
        )
        WHERE id = ?`,
-      [ticket.id, ticket.id],
-    );
-    return res.json({ success: true, status: ticket.status, messages, unreadCount: 0 });
-  } catch (error) {
-    console.error("No se pudo cargar la conversación de soporte:", error);
-    return res.status(500).json({
-      success: false,
-      message: "No se pudo cargar la conversación de soporte.",
-    });
-  }
-});
+        [ticket.id, ticket.id],
+      );
+      return res.json({
+        success: true,
+        status: ticket.status,
+        messages,
+        unreadCount: 0,
+      });
+    } catch (error) {
+      console.error("No se pudo cargar la conversación de soporte:", error);
+      return res.status(500).json({
+        success: false,
+        message: "No se pudo cargar la conversación de soporte.",
+      });
+    }
+  },
+);
 
-router.post("/support/tickets/:id/messages", supportMessageLimiter, async (req, res) => {
-  const { message } = req.body;
-  if (!validateSupportMessage(message)) {
-    return res.status(400).json({
-      success: false,
-      message: "Escribe un mensaje de hasta 2000 caracteres.",
-    });
-  }
-  try {
-    const ticket = await getPublicSupportTicket(
-      req.params.id,
-      req.headers["x-support-token"],
-    );
-    if (!ticket) {
-      return res.status(404).json({
+router.post(
+  "/support/tickets/:id/messages",
+  supportMessageLimiter,
+  async (req, res) => {
+    const { message } = req.body;
+    if (!validateSupportMessage(message)) {
+      return res.status(400).json({
         success: false,
-        message: "No se encontró la conversación de soporte.",
+        message: "Escribe un mensaje de hasta 2000 caracteres.",
       });
     }
-    if (ticket.status === "closed") {
-      return res.status(409).json({
+    try {
+      const ticket = await getPublicSupportTicket(
+        req.params.id,
+        req.headers["x-support-token"],
+      );
+      if (!ticket) {
+        return res.status(404).json({
+          success: false,
+          message: "No se encontró la conversación de soporte.",
+        });
+      }
+      if (ticket.status === "closed") {
+        return res.status(409).json({
+          success: false,
+          message: "Esta conversación fue cerrada por soporte.",
+        });
+      }
+      await pool.execute(
+        "INSERT INTO SupportMessages (ticket_id, sender, body) VALUES (?, 'user', ?)",
+        [ticket.id, message.trim()],
+      );
+      await pool.execute(
+        "UPDATE SupportTickets SET updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+        [ticket.id],
+      );
+      return res.status(201).json({ success: true });
+    } catch (error) {
+      console.error("No se pudo enviar el mensaje a soporte:", error);
+      return res.status(500).json({
         success: false,
-        message: "Esta conversación fue cerrada por soporte.",
+        message: "No se pudo enviar el mensaje.",
       });
     }
-    await pool.execute(
-      "INSERT INTO SupportMessages (ticket_id, sender, body) VALUES (?, 'user', ?)",
-      [ticket.id, message.trim()],
-    );
-    await pool.execute(
-      "UPDATE SupportTickets SET updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-      [ticket.id],
-    );
-    return res.status(201).json({ success: true });
-  } catch (error) {
-    console.error("No se pudo enviar el mensaje a soporte:", error);
-    return res.status(500).json({
-      success: false,
-      message: "No se pudo enviar el mensaje.",
-    });
-  }
-});
+  },
+);
 
 router.post("/admin/login", async (req, res) => {
   try {
@@ -469,7 +499,8 @@ router.get("/admin/users", checkAdminToken, async (req, res) => {
 router.patch("/admin/users/:id/status", checkAdminToken, async (req, res) => {
   const userId = Number(req.params.id);
   const { status } = req.body;
-  const reason = typeof req.body.reason === "string" ? req.body.reason.trim() : "";
+  const reason =
+    typeof req.body.reason === "string" ? req.body.reason.trim() : "";
   if (!Number.isSafeInteger(userId) || userId < 1) {
     return res.status(400).json({ success: false, message: "ID inválido." });
   }
@@ -512,7 +543,8 @@ router.patch("/admin/users/:id/status", checkAdminToken, async (req, res) => {
 
 router.post("/admin/users/:id/reports", checkAdminToken, async (req, res) => {
   const userId = Number(req.params.id);
-  const reason = typeof req.body.reason === "string" ? req.body.reason.trim() : "";
+  const reason =
+    typeof req.body.reason === "string" ? req.body.reason.trim() : "";
   if (!Number.isSafeInteger(userId) || userId < 1) {
     return res.status(400).json({ success: false, message: "ID inválido." });
   }
@@ -524,7 +556,9 @@ router.post("/admin/users/:id/reports", checkAdminToken, async (req, res) => {
   }
 
   try {
-    const [users] = await pool.execute("SELECT id FROM Users WHERE id = ?", [userId]);
+    const [users] = await pool.execute("SELECT id FROM Users WHERE id = ?", [
+      userId,
+    ]);
     if (users.length === 0) {
       return res.status(404).json({
         success: false,
@@ -665,131 +699,143 @@ router.get("/admin/support/tickets", checkAdminToken, async (req, res) => {
   }
 });
 
-router.get("/admin/support/tickets/:id/messages", checkAdminToken, async (req, res) => {
-  const ticketId = Number(req.params.id);
-  if (!Number.isSafeInteger(ticketId) || ticketId < 1) {
-    return res.status(400).json({ success: false, message: "ID inválido." });
-  }
-  try {
-    const [tickets] = await pool.execute(
-      "SELECT id, user_phone, status FROM SupportTickets WHERE id = ?",
-      [ticketId],
-    );
-    if (!tickets.length) {
-      return res.status(404).json({
-        success: false,
-        message: "No se encontró la conversación.",
-      });
+router.get(
+  "/admin/support/tickets/:id/messages",
+  checkAdminToken,
+  async (req, res) => {
+    const ticketId = Number(req.params.id);
+    if (!Number.isSafeInteger(ticketId) || ticketId < 1) {
+      return res.status(400).json({ success: false, message: "ID inválido." });
     }
-    const [messages] = await pool.execute(
-      `SELECT id, sender, body, created_at
+    try {
+      const [tickets] = await pool.execute(
+        "SELECT id, user_phone, status FROM SupportTickets WHERE id = ?",
+        [ticketId],
+      );
+      if (!tickets.length) {
+        return res.status(404).json({
+          success: false,
+          message: "No se encontró la conversación.",
+        });
+      }
+      const [messages] = await pool.execute(
+        `SELECT id, sender, body, created_at
        FROM SupportMessages
        WHERE ticket_id = ?
        ORDER BY created_at ASC, id ASC`,
-      [ticketId],
-    );
-    await pool.execute(
-      `UPDATE SupportTickets
+        [ticketId],
+      );
+      await pool.execute(
+        `UPDATE SupportTickets
        SET admin_read_message_id = GREATEST(
          admin_read_message_id,
          COALESCE((SELECT MAX(id) FROM SupportMessages WHERE ticket_id = ? AND sender = 'user'), 0)
        )
        WHERE id = ?`,
-      [ticketId, ticketId],
-    );
-    return res.json({
-      success: true,
-      ticket: tickets[0],
-      messages,
-    });
-  } catch (error) {
-    console.error("No se pudo abrir el ticket de soporte:", error);
-    return res.status(500).json({
-      success: false,
-      message: "No se pudo abrir la conversación.",
-    });
-  }
-});
+        [ticketId, ticketId],
+      );
+      return res.json({
+        success: true,
+        ticket: tickets[0],
+        messages,
+      });
+    } catch (error) {
+      console.error("No se pudo abrir el ticket de soporte:", error);
+      return res.status(500).json({
+        success: false,
+        message: "No se pudo abrir la conversación.",
+      });
+    }
+  },
+);
 
-router.post("/admin/support/tickets/:id/messages", checkAdminToken, async (req, res) => {
-  const ticketId = Number(req.params.id);
-  const { message } = req.body;
-  if (!Number.isSafeInteger(ticketId) || ticketId < 1) {
-    return res.status(400).json({ success: false, message: "ID inválido." });
-  }
-  if (!validateSupportMessage(message)) {
-    return res.status(400).json({
-      success: false,
-      message: "Escribe un mensaje de hasta 2000 caracteres.",
-    });
-  }
-  try {
-    const [tickets] = await pool.execute(
-      "SELECT status FROM SupportTickets WHERE id = ?",
-      [ticketId],
-    );
-    if (!tickets.length) {
-      return res.status(404).json({
+router.post(
+  "/admin/support/tickets/:id/messages",
+  checkAdminToken,
+  async (req, res) => {
+    const ticketId = Number(req.params.id);
+    const { message } = req.body;
+    if (!Number.isSafeInteger(ticketId) || ticketId < 1) {
+      return res.status(400).json({ success: false, message: "ID inválido." });
+    }
+    if (!validateSupportMessage(message)) {
+      return res.status(400).json({
         success: false,
-        message: "No se encontró la conversación.",
+        message: "Escribe un mensaje de hasta 2000 caracteres.",
       });
     }
-    if (tickets[0].status === "closed") {
-      return res.status(409).json({
+    try {
+      const [tickets] = await pool.execute(
+        "SELECT status FROM SupportTickets WHERE id = ?",
+        [ticketId],
+      );
+      if (!tickets.length) {
+        return res.status(404).json({
+          success: false,
+          message: "No se encontró la conversación.",
+        });
+      }
+      if (tickets[0].status === "closed") {
+        return res.status(409).json({
+          success: false,
+          message: "Reabre la conversación para responder.",
+        });
+      }
+      await pool.execute(
+        "INSERT INTO SupportMessages (ticket_id, sender, body) VALUES (?, 'admin', ?)",
+        [ticketId, message.trim()],
+      );
+      await pool.execute(
+        "UPDATE SupportTickets SET updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+        [ticketId],
+      );
+      return res.status(201).json({ success: true });
+    } catch (error) {
+      console.error("No se pudo responder al ticket de soporte:", error);
+      return res.status(500).json({
         success: false,
-        message: "Reabre la conversación para responder.",
+        message: "No se pudo enviar la respuesta.",
       });
     }
-    await pool.execute(
-      "INSERT INTO SupportMessages (ticket_id, sender, body) VALUES (?, 'admin', ?)",
-      [ticketId, message.trim()],
-    );
-    await pool.execute(
-      "UPDATE SupportTickets SET updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-      [ticketId],
-    );
-    return res.status(201).json({ success: true });
-  } catch (error) {
-    console.error("No se pudo responder al ticket de soporte:", error);
-    return res.status(500).json({
-      success: false,
-      message: "No se pudo enviar la respuesta.",
-    });
-  }
-});
+  },
+);
 
-router.patch("/admin/support/tickets/:id/status", checkAdminToken, async (req, res) => {
-  const ticketId = Number(req.params.id);
-  const { status } = req.body;
-  if (!Number.isSafeInteger(ticketId) || ticketId < 1) {
-    return res.status(400).json({ success: false, message: "ID inválido." });
-  }
-  if (!["open", "closed"].includes(status)) {
-    return res.status(400).json({
-      success: false,
-      message: "El estado debe ser abierto o cerrado.",
-    });
-  }
-  try {
-    const [result] = await pool.execute(
-      "UPDATE SupportTickets SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-      [status, ticketId],
-    );
-    if (!result.affectedRows) {
-      return res.status(404).json({
+router.patch(
+  "/admin/support/tickets/:id/status",
+  checkAdminToken,
+  async (req, res) => {
+    const ticketId = Number(req.params.id);
+    const { status } = req.body;
+    if (!Number.isSafeInteger(ticketId) || ticketId < 1) {
+      return res.status(400).json({ success: false, message: "ID inválido." });
+    }
+    if (!["open", "closed"].includes(status)) {
+      return res.status(400).json({
         success: false,
-        message: "No se encontró la conversación.",
+        message: "El estado debe ser abierto o cerrado.",
       });
     }
-    return res.json({ success: true, status });
-  } catch (error) {
-    console.error("No se pudo actualizar el ticket de soporte:", error);
-    return res.status(500).json({
-      success: false,
-      message: "No se pudo actualizar el estado de la conversación.",
-    });
-  }
-});
+    try {
+      const [result] = await pool.execute(
+        "UPDATE SupportTickets SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+        [status, ticketId],
+      );
+      if (!result.affectedRows) {
+        return res.status(404).json({
+          success: false,
+          message: "No se encontró la conversación.",
+        });
+      }
+      return res.json({ success: true, status });
+    } catch (error) {
+      console.error("No se pudo actualizar el ticket de soporte:", error);
+      return res.status(500).json({
+        success: false,
+        message: "No se pudo actualizar el estado de la conversación.",
+      });
+    }
+  },
+);
 
 // Envía el OTP al número
 router.post("/send-otp", sendOtpLimiter, (req, res) => svc.sendOTP(req, res));
@@ -1860,24 +1906,53 @@ router.get("/whatsapp-qr", checkAdminToken, async (req, res) => {
 
 // Genera un código de vinculación para la sesión central (solo admin)
 router.post("/whatsapp-pairing-code", checkAdminToken, async (req, res) => {
+  const requestId = randomUUID();
+  let phone;
   try {
-    const { phone } = req.body;
-    if (!phone) {
-      return res.status(400).json({
-        success: false,
-        error: "El teléfono es requerido (ej: +573001234567).",
-      });
-    }
-    const code = await requestCentralPairingCode(phone);
+    phone = normalizeWhatsAppPairingPhone(req.body?.phone);
+  } catch (error) {
+    console.warn("[Admin WhatsApp pairing] Invalid phone format.", {
+      requestId,
+      error: error.message,
+    });
+    return res.status(400).json({
+      success: false,
+      requestId,
+      error: error.message,
+    });
+  }
+
+  const digits = phone.slice(1);
+  console.info("[Admin WhatsApp pairing] Request accepted.", {
+    requestId,
+    phone: `${phone.slice(0, 3)}${"*".repeat(Math.max(0, digits.length - 5))}${digits.slice(-2)}`,
+    digitCount: digits.length,
+  });
+  try {
+    const { code, pairingRequestId } = await requestCentralPairingCode(
+      phone,
+      requestId,
+    );
+    console.info("[Admin WhatsApp pairing] Code delivered to Admin.", {
+      requestId,
+      pairingRequestId,
+    });
     return res.status(200).json({
       success: true,
+      requestId,
       status: "waiting_pairing_code",
+      phone,
       pairingCode: code,
     });
   } catch (error) {
-    console.error("Error generando código central:", error);
+    console.error("[Admin WhatsApp pairing] Request failed.", {
+      requestId,
+      errorName: error?.name,
+      error: error?.message,
+    });
     return res.status(503).json({
       success: false,
+      requestId,
       error: error.message || "No se pudo generar el código de vinculación.",
     });
   }

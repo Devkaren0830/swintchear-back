@@ -1,8 +1,10 @@
 import makeWASocket, {
+  Browsers,
   DisconnectReason,
   fetchLatestBaileysVersion,
   BufferJSON,
 } from "@whiskeysockets/baileys";
+import { randomUUID } from "node:crypto";
 import { Boom } from "@hapi/boom";
 import pino from "pino";
 import { useMySQLAuthState } from "./whatsappAuthState.js";
@@ -12,6 +14,7 @@ import {
   markMessagesAsRead,
 } from "./whatsappSync.js";
 import pool from "./db.js";
+import { normalizeWhatsAppPairingPhone } from "./whatsappPairingPhone.js";
 
 let sock = null;
 let io = null; // Instancia de Socket.io para emitir estados al frontend
@@ -28,6 +31,9 @@ let pairingMode = false;
 let pairingRequested = false;
 let pairingPhone = null;
 let pairingDone = false;
+let pairingFailure = null;
+let pairingRequestId = null;
+let credsSaving = Promise.resolve();
 
 // ── Anti-detección: cola de mensajes y rate limiting global ──
 const messageQueue = [];
@@ -303,6 +309,41 @@ function getReconnectDelay(attempts) {
   return Math.floor(baseDelay + jitter);
 }
 
+function scheduleWhatsAppReconnect(delay) {
+  clearTimeout(reconnectTimer);
+  reconnectTimer = setTimeout(() => {
+    initWhatsApp().catch((error) => {
+      console.error("[WhatsApp] Reconnect initialization failed.", {
+        requestId: pairingRequestId,
+        errorName: error?.name,
+        error: error?.message,
+      });
+
+      if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
+        if (io) {
+          io.emit("whatsapp_error", {
+            code: "MAX_RETRIES",
+            message: "No se pudo restablecer la conexión de WhatsApp.",
+          });
+        }
+        return;
+      }
+
+      const retryDelay = getReconnectDelay(reconnectAttempts);
+      reconnectAttempts += 1;
+      connectionStatus = "reconnecting";
+      if (io) {
+        io.emit("whatsapp_reconnecting", {
+          attempt: reconnectAttempts,
+          maxAttempts: MAX_RECONNECT_ATTEMPTS,
+          delay: retryDelay,
+        });
+      }
+      scheduleWhatsAppReconnect(retryDelay);
+    });
+  }, delay);
+}
+
 async function initWhatsApp() {
   if (connecting) {
     console.log("⚠️ Ya hay una conexión de WhatsApp en curso, ignorando...");
@@ -318,10 +359,9 @@ async function initWhatsApp() {
     sock = makeWASocket({
       version,
       auth: state,
-      printQRInTerminal: true,
+      printQRInTerminal: false,
       logger: getLogger(),
-      // Browser realista para evitar detección
-      browser: ["Chrome", "Desktop", "120.0.0.0"],
+      browser: Browsers.ubuntu("Chrome"),
       markOnlineOnConnect: false,
       // Generar ID único por sesión para no parecer bot
       generateHighQualityLinkPreview: false,
@@ -336,7 +376,25 @@ async function initWhatsApp() {
       maxMsgRetryCount: 3,
     });
 
-    sock.ev.on("creds.update", saveCreds);
+    let wasRegistered = state.creds.registered;
+    sock.ev.on("creds.update", () => {
+      const save = credsSaving.catch(() => {}).then(() => saveCreds());
+      credsSaving = save;
+      save.catch((error) => {
+        console.error("[WhatsApp] Failed to persist central credentials.", {
+          requestId: pairingRequestId,
+          errorName: error?.name,
+          error: error?.message,
+        });
+      });
+
+      if (!wasRegistered && state.creds.registered) {
+        console.info("[WhatsApp pairing] Baileys marked the central account as registered.", {
+          requestId: pairingRequestId,
+        });
+      }
+      wasRegistered = state.creds.registered;
+    });
 
     // Procesar mensajes recibidos y sincronizar con la base de datos
     sock.ev.on("messages.upsert", async ({ messages }) => {
@@ -484,6 +542,10 @@ async function initWhatsApp() {
         connection,
         hasQr: !!qr,
         isNewLogin,
+        pairingMode,
+        pairingRequested,
+        pairingRequestId,
+        credentialsRegistered: state.creds.registered,
         lastDisconnectError: lastDisconnect?.error?.message,
         lastDisconnectCode: lastDisconnect?.error?.output?.statusCode,
       });
@@ -505,15 +567,33 @@ async function initWhatsApp() {
       // Pedir el código cuando llega el QR en modo pairing (una sola vez)
       if (qr && pairingMode && !pairingRequested) {
         pairingRequested = true;
+        const pairingSocket = sock;
+        const requestId = pairingRequestId;
+        console.info("[WhatsApp pairing] Challenge received; requesting device code.", {
+          requestId,
+          status: connectionStatus,
+        });
         try {
           const code = await sock.requestPairingCode(
-            pairingPhone.replace("+", ""),
+            pairingPhone.slice(1),
           );
+          if (sock !== pairingSocket || !pairingMode) {
+            console.warn("[WhatsApp pairing] Ignoring a stale code response.", {
+              requestId,
+            });
+            return;
+          }
           pairingCode = code;
           pairingDone = true;
           qrCode = null;
           connectionStatus = "waiting_pairing_code";
-          console.log(`🔑 [WhatsApp] Código generado: ${pairingCode}`);
+          connecting = false;
+          pairingFailure = null;
+          console.info("[WhatsApp pairing] Device code generated successfully.", {
+            requestId,
+            codeLength: code?.length ?? 0,
+            status: connectionStatus,
+          });
           if (io) {
             io.emit("whatsapp_pairing_code", { pairingCode });
           }
@@ -521,8 +601,16 @@ async function initWhatsApp() {
           pairingRequested = false;
           pairingMode = false;
           connectionStatus = "disconnected";
+          pairingFailure = error;
+          connecting = false;
           console.error(
-            `❌ [WhatsApp] No se pudo generar el código: ${error.message}`,
+            "[WhatsApp pairing] Baileys rejected the device-code request.",
+            {
+              requestId,
+              errorName: error?.name,
+              error: error?.message,
+              status: connectionStatus,
+            },
           );
           if (io) {
             io.emit("whatsapp_error", {
@@ -545,6 +633,20 @@ async function initWhatsApp() {
         console.log(
           `❌ [WhatsApp] Conexión cerrada. Código: ${statusCode} (${reason}). Error: ${errorMsg}`,
         );
+        if (pairingMode) {
+          console.warn("[WhatsApp pairing] Socket closed during device linking.", {
+            requestId: pairingRequestId,
+            statusCode,
+            reason,
+            pairingCodeIssued: Boolean(pairingCode),
+            pairingCompleted: pairingDone,
+          });
+          if (!pairingDone) {
+            pairingFailure = new Error(
+              `WhatsApp cerró la conexión antes de emitir un código (status ${statusCode ?? "unknown"}).`,
+            );
+          }
+        }
 
         connectionStatus = "disconnected";
         qrCode = null;
@@ -591,6 +693,24 @@ async function initWhatsApp() {
           console.log(
             "🔁 [WhatsApp] Reinicio requerido tras vincular, reconectando...",
           );
+          try {
+            await credsSaving;
+            console.info("[WhatsApp pairing] Credentials persisted before post-pairing restart.", {
+              requestId: pairingRequestId,
+              credentialsRegistered: state.creds.registered,
+            });
+          } catch (error) {
+            pairingFailure = error;
+            pairingMode = false;
+            pairingDone = false;
+            connectionStatus = "disconnected";
+            console.error("[WhatsApp pairing] Could not persist credentials before restart.", {
+              requestId: pairingRequestId,
+              errorName: error?.name,
+              error: error?.message,
+            });
+            return;
+          }
           pairingMode = false;
           pairingRequested = false;
           pairingCode = null;
@@ -599,7 +719,7 @@ async function initWhatsApp() {
           if (io) {
             io.emit("whatsapp_status", { status: "connecting" });
           }
-          reconnectTimer = setTimeout(() => initWhatsApp(), 1500);
+          scheduleWhatsAppReconnect(1500);
           return;
         }
 
@@ -646,7 +766,7 @@ async function initWhatsApp() {
           );
           reconnectAttempts++;
           clearTimeout(reconnectTimer);
-          reconnectTimer = setTimeout(() => initWhatsApp(), delay);
+          scheduleWhatsAppReconnect(delay);
 
           if (io) {
             io.emit("whatsapp_reconnecting", {
@@ -671,6 +791,27 @@ async function initWhatsApp() {
       }
 
       if (connection === "open") {
+        if (pairingMode && !state.creds.registered) {
+          console.info("[WhatsApp pairing] Initial socket opened; waiting for device confirmation.", {
+            requestId: pairingRequestId,
+          });
+          return;
+        }
+
+        const linkedPhone = extractPhoneFromJid(sock?.user?.id);
+        if (pairingMode && linkedPhone && linkedPhone !== pairingPhone) {
+          pairingFailure = new Error(
+            "WhatsApp vinculó un número distinto al indicado. Comprueba el teléfono e inténtalo de nuevo.",
+          );
+          console.error("[WhatsApp pairing] Linked account number does not match requested phone.", {
+            requestId: pairingRequestId,
+            requestedPhone: `${pairingPhone.slice(0, 3)}${"*".repeat(Math.max(0, pairingPhone.length - 5))}${pairingPhone.slice(-2)}`,
+            linkedPhone: `${linkedPhone.slice(0, 3)}${"*".repeat(Math.max(0, linkedPhone.length - 5))}${linkedPhone.slice(-2)}`,
+          });
+          await logoutWhatsApp(false);
+          return;
+        }
+
         connectionStatus = "connected";
         qrCode = null;
         connecting = false;
@@ -713,6 +854,10 @@ async function initWhatsApp() {
   } catch (err) {
     console.error("❌ [WhatsApp] Error iniciando WhatsApp:", err);
     connecting = false;
+    connectionStatus = "disconnected";
+    qrCode = null;
+    if (pairingMode) pairingFailure = err;
+    if (io) io.emit("whatsapp_status", { status: "disconnected" });
     throw err;
   }
 }
@@ -749,33 +894,55 @@ function getPairingCode() {
  * @param {string} phone - Número E.164 con código de país (ej: +573001234567)
  * @returns {Promise<string>} Código de vinculación
  */
-async function requestCentralPairingCode(phone) {
+async function requestCentralPairingCode(phone, correlationId = randomUUID()) {
+  const requestId = correlationId;
+  const startedAt = Date.now();
+  const normalizedPhone = normalizeWhatsAppPairingPhone(phone);
+  const digits = normalizedPhone.slice(1);
+  const maskedPhone = `${normalizedPhone.slice(0, 3)}${"*".repeat(Math.max(0, digits.length - 5))}${digits.slice(-2)}`;
+  pairingRequestId = requestId;
+  pairingFailure = null;
+  console.info("[WhatsApp pairing] Admin requested a device code.", {
+    requestId,
+    phone: maskedPhone,
+    digitCount: digits.length,
+    currentStatus: connectionStatus,
+    socketAvailable: Boolean(sock),
+  });
+
   if (connectionStatus === "connected") {
+    console.warn("[WhatsApp pairing] Request rejected because the central account is already connected.", {
+      requestId,
+    });
     throw new Error("WhatsApp ya está conectado.");
   }
-  if (!phone || typeof phone !== "string" || !phone.trim().startsWith("+")) {
-    throw new Error(
-      "El teléfono debe incluir un código de país válido (ej: +573001234567).",
-    );
-  }
-
-  pairingPhone = phone.trim();
+  pairingPhone = normalizedPhone;
+  const pairingPhoneDigits = pairingPhone.slice(1);
 
   // Si ya hay un socket vivo esperando código, pedir uno nuevo al mismo
   if (connectionStatus === "waiting_pairing_code" && sock && pairingRequested) {
     try {
       const fresh = await sock.requestPairingCode(
-        pairingPhone.replace("+", ""),
+        pairingPhoneDigits,
       );
       if (fresh) {
         pairingCode = fresh;
         pairingDone = true;
+        pairingFailure = null;
+        console.info("[WhatsApp pairing] A fresh code was generated on the existing socket.", {
+          requestId,
+          codeLength: fresh.length,
+          elapsedMs: Date.now() - startedAt,
+        });
         if (io) io.emit("whatsapp_pairing_code", { pairingCode });
-        console.log(`🔁 [WhatsApp] Código renovado: ${pairingCode}`);
-        return fresh;
+        return { code: fresh, pairingRequestId: requestId };
       }
     } catch (err) {
-      console.log(`ℹ️ [WhatsApp] Renovación directa falló: ${err.message}`);
+      console.warn("[WhatsApp pairing] Reusing the existing socket failed; starting a fresh session.", {
+        requestId,
+        errorName: err?.name,
+        error: err?.message,
+      });
     }
   }
 
@@ -784,10 +951,19 @@ async function requestCentralPairingCode(phone) {
   reconnectTimer = null;
   reconnectAttempts = 0;
   if (sock) {
+    console.info("[WhatsApp pairing] Closing the previous socket before pairing.", {
+      requestId,
+      previousStatus: connectionStatus,
+    });
     try {
       await sock.logout();
-    } catch {
+    } catch (error) {
       /* socket ya cerrado */
+      console.warn("[WhatsApp pairing] Previous socket logout did not complete cleanly.", {
+        requestId,
+        errorName: error?.name,
+        error: error?.message,
+      });
     }
     sock = null;
   }
@@ -795,8 +971,16 @@ async function requestCentralPairingCode(phone) {
   try {
     const { clearAuth } = await useMySQLAuthState();
     await clearAuth();
+    console.info("[WhatsApp pairing] Previous central credentials cleared.", {
+      requestId,
+    });
   } catch (err) {
-    console.error("Error limpiando auth para pairing:", err.message);
+    console.error("[WhatsApp pairing] Failed to clear previous credentials.", {
+      requestId,
+      errorName: err?.name,
+      error: err?.message,
+    });
+    throw new Error("No se pudo preparar la sesión de WhatsApp. Intenta de nuevo.");
   }
 
   pairingMode = true;
@@ -807,17 +991,57 @@ async function requestCentralPairingCode(phone) {
   connectionStatus = "connecting";
   connecting = false;
 
-  await initWhatsApp();
+  console.info("[WhatsApp pairing] Starting a fresh Baileys socket.", {
+    requestId,
+    phone: maskedPhone,
+  });
+  try {
+    await initWhatsApp();
+  } catch (error) {
+    console.error("[WhatsApp pairing] Socket initialization failed.", {
+      requestId,
+      errorName: error?.name,
+      error: error?.message,
+    });
+    pairingMode = false;
+    pairingFailure = error;
+    throw new Error("No se pudo iniciar WhatsApp para generar el código.");
+  }
 
-  // Esperar a que llegue el código (máx 15s)
-  const deadline = Date.now() + 15000;
-  while (!pairingCode && Date.now() < deadline) {
+  // Baileys must first open the socket and emit a QR before it can request a pairing code.
+  const deadline = Date.now() + 60000;
+  console.info("[WhatsApp pairing] Waiting for the pairing response.", {
+    requestId,
+    timeoutMs: deadline - Date.now(),
+  });
+  while (!pairingCode && !pairingFailure && Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 250));
   }
+  if (pairingFailure) {
+    console.error("[WhatsApp pairing] Pairing flow failed before a code was returned.", {
+      requestId,
+      elapsedMs: Date.now() - startedAt,
+      errorName: pairingFailure?.name,
+      error: pairingFailure?.message,
+      status: connectionStatus,
+    });
+    throw new Error(pairingFailure.message || "WhatsApp no pudo generar el código.");
+  }
   if (!pairingCode) {
+    console.error("[WhatsApp pairing] Timed out waiting for a pairing response.", {
+      requestId,
+      elapsedMs: Date.now() - startedAt,
+      status: connectionStatus,
+      socketAvailable: Boolean(sock),
+      pairingRequested,
+    });
     throw new Error("WhatsApp no respondió a tiempo. Intenta de nuevo.");
   }
-  return pairingCode;
+  console.info("[WhatsApp pairing] Pairing code response returned to Admin.", {
+    requestId,
+    elapsedMs: Date.now() - startedAt,
+  });
+  return { code: pairingCode, pairingRequestId: requestId };
 }
 
 /**
