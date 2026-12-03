@@ -15,7 +15,7 @@ import { useMySQLAuthState } from "./whatsappAuthState.js";
 import pool from "./db.js";
 import { findWhatsAppMessageByProviderId } from "./whatsappMessageCorrelation.js";
 import { saveWhatsAppContact } from "./whatsappSync.js";
-import { uploadAudio, uploadFile } from "../utils/cloudinaryUpload.js";
+import { uploadAudio, uploadFile, uploadImage } from "../utils/cloudinaryUpload.js";
 import { parsePhoneNumberFromString } from "libphonenumber-js";
 import { sendPushNotification } from "./pushNotifications.js";
 import {
@@ -52,6 +52,18 @@ function normalizePhoneNumber(phone) {
   return parsed?.isValid() ? parsed.number : null;
 }
 
+// Duración (s) leyendo el último granule position de un ogg/opus (48 kHz).
+async function getOggDurationSeconds(buffer) {
+  try {
+    const idx = buffer.lastIndexOf("OggS");
+    if (idx < 0 || buffer.length < idx + 14) return 1;
+    const granule = Number(buffer.readBigUInt64LE(idx + 6));
+    return Math.max(1, Math.round(granule / 48000));
+  } catch {
+    return 1;
+  }
+}
+
 async function convertAudioToWhatsAppFormat(buffer, inputExtension = "webm") {
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "swintchear-audio-"));
   const inputPath = path.join(tempDir, `input.${inputExtension}`);
@@ -63,9 +75,14 @@ async function convertAudioToWhatsAppFormat(buffer, inputExtension = "webm") {
         "-y",
         "-i", inputPath,
         "-vn",
+        "-map_metadata", "-1",
         "-c:a", "libopus",
-        "-b:a", "64k",
+        "-b:a", "48k",
+        "-ar", "48000",
         "-ac", "1",
+        "-application", "voip",
+        "-avoid_negative_ts", "make_zero",
+        "-f", "ogg",
         outputPath,
       ]);
       let stderr = "";
@@ -159,9 +176,12 @@ function scheduleReconnect(id, session) {
   const attempt = session.reconnectAttempts;
   const maxAttempts = 10;
 
-  // Sin más intentos: dejar el estado en disconnected para que el frontend
-  // pueda regenerar la credencial por su cuenta (código o QR).
-  if (attempt > maxAttempts) {
+  // Sesión ya vinculada: nunca rendirse. Tras los intentos rápidos se sigue
+  // reintentando cada 5 min para no perder mensajes si WhatsApp o la red caen.
+  // Una sesión en proceso de vincular (QR/código) sí se corta para que el
+  // frontend pida una credencial nueva.
+  const slowRetry = attempt > maxAttempts && !session.pairingMode && session.everConnected === true;
+  if (attempt > maxAttempts && !slowRetry) {
     session.status = "disconnected";
     session.reconnectAttempts = 0;
     emit(id, {
@@ -174,7 +194,7 @@ function scheduleReconnect(id, session) {
   }
 
   // Backoff exponencial con jitter: 5s, 10s, 20s, 40s, 60s...
-  const baseDelay = Math.min(5000 * Math.pow(2, attempt - 1), 60000);
+  const baseDelay = slowRetry ? 300000 : Math.min(5000 * Math.pow(2, attempt - 1), 60000);
   const jitter = baseDelay * 0.2 * (Math.random() * 2 - 1); // ±20%
   const delay = Math.floor(baseDelay + jitter);
 
@@ -455,6 +475,7 @@ async function start(userId, expectedPhone = null, pairingMode = false) {
         session.reconnectAttempts = 0;
         startHealthWatchdog(id, session);
         emit(id, { status: session.status, qr: null });
+        session.everConnected = true;
         console.log(`✅ [WhatsApp:${id}] Conectado correctamente para ${session.ownerPhone}`);
         if (pendingDeliveryProcessor) {
           Promise.resolve(pendingDeliveryProcessor(id)).catch((error) => {
@@ -544,6 +565,7 @@ async function start(userId, expectedPhone = null, pairingMode = false) {
 
         if (code === DisconnectReason.loggedOut && !session.stopped && !session.logoutHandled) {
           session.logoutHandled = true;
+          session.everConnected = false;
           session.linking = false;
           useMySQLAuthState(`user:${id}`)
             .then((auth) => auth.clearAuth())
@@ -566,21 +588,12 @@ async function start(userId, expectedPhone = null, pairingMode = false) {
               console.error(`Error limpiando auth tras connectionReplaced (${id}):`, error.message);
             });
         } else if (shouldAutoReconnect && !session.stopped) {
-          // Reintentar con backoff exponencial (máx 10 intentos)
-          if (session.reconnectAttempts < 10) {
-            scheduleReconnect(id, session);
-          } else {
-            console.error(`❌ [WhatsApp:${id}] Máximo de reintentos alcanzado.`);
-            emit(id, { 
-              status: "disconnected", 
-              qr: null, 
-              error: "Máximos reintentos alcanzados. Reinicia la conexión manualmente.",
-              code: "MAX_RETRIES"
-            });
-          }
+          // Reintentar con backoff exponencial; tras los intentos rápidos
+          // scheduleReconnect sigue cada 5 min (sesión vinculada).
+          scheduleReconnect(id, session);
         }
       }
-      
+
       // Manejar nuevo login
       if (isNewLogin) {
         console.log(`🔑 [WhatsApp:${id}] Nuevo login detectado`);
@@ -624,11 +637,19 @@ async function processMessages(
     const content = unwrapWhatsAppMessage(msg.message);
     const audioMessage = content.audioMessage;
     const documentMessage = content.documentMessage;
+    const imageMessage = content.imageMessage;
     const text = content.conversation
       || content.extendedTextMessage?.text
+      || imageMessage?.caption
       || documentMessage?.caption
       || "";
-    const type = audioMessage ? "audio" : documentMessage ? "file" : "text";
+    const type = audioMessage
+      ? "audio"
+      : imageMessage
+        ? "image"
+        : documentMessage
+          ? "file"
+          : "text";
     const sender = msg.key.fromMe ? owner : contactPhone;
     const receiver = msg.key.fromMe ? contactPhone : owner;
     if (!sender || !receiver) {
@@ -649,6 +670,7 @@ async function processMessages(
     if (
       (type === "text" && !text.trim())
       || (type === "audio" && !audioMessage)
+      || (type === "image" && !imageMessage)
       || (type === "file" && !documentMessage)
     ) {
       console.log(
@@ -658,7 +680,7 @@ async function processMessages(
       );
       continue;
     }
-    const dedupeText = text || documentMessage?.fileName || type;
+    const dedupeText = text || documentMessage?.fileName || (type === "image" ? "image" : type);
     const outgoingKey = `${userId}:${contactPhone?.replace(/\D/g, "")}:${dedupeText}`;
     if (msg.key.fromMe && recentOutgoing.has(outgoingKey)) {
       console.log(`📩 [WhatsApp:${userId}] Descartado: eco saliente (${dedupeText})`);
@@ -692,7 +714,14 @@ async function processMessages(
 
       let audio = null;
       let files = null;
-      if (audioMessage) {
+      let images = null;
+      if (imageMessage) {
+        const buffer = await downloadWhatsAppMedia(imageMessage, "image");
+        const imageUrl = await uploadImage(
+          `data:${(imageMessage.mimetype || "image/jpeg").split(";")[0]};base64,${buffer.toString("base64")}`,
+        );
+        images = [imageUrl];
+      } else if (audioMessage) {
         const buffer = await downloadWhatsAppMedia(audioMessage, "audio");
         const normalizedAudio = await convertAudioToWhatsAppFormat(
           buffer,
@@ -717,8 +746,8 @@ async function processMessages(
       }
       const [result] = await pool.execute(
         `INSERT INTO Messages
-          (sender_phone, receiver_phone, text, type, audio, files, client_message_id, whatsapp_message_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          (sender_phone, receiver_phone, text, type, audio, files, images, client_message_id, whatsapp_message_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON DUPLICATE KEY UPDATE id = LAST_INSERT_ID(id)`,
         [
           sender,
@@ -727,6 +756,7 @@ async function processMessages(
           type,
           audio,
           files ? JSON.stringify(files) : null,
+          images ? JSON.stringify(images) : null,
           id,
           id,
         ],
@@ -740,7 +770,7 @@ async function processMessages(
         type,
         audio,
         files,
-        images: null,
+        images,
         videos: null,
         whatsappMessageId: id,
         isRead: false,
@@ -761,7 +791,9 @@ async function processMessages(
         const notificationBody = text.trim()
           || (type === "audio"
             ? "Te envió un audio"
-            : documentMessage
+            : type === "image"
+              ? "Te envió una foto"
+              : documentMessage
               ? `Te envió un archivo${documentMessage.fileName ? `: ${documentMessage.fileName}` : ""}`
               : "Tienes un mensaje nuevo");
 
@@ -1013,11 +1045,24 @@ export async function sendUserWhatsAppMessage(userId, phone, payload, expectedPh
       remoteAudio.buffer,
       remoteAudio.extension,
     );
-    return s.socket.sendMessage(jid, {
+    const seconds = await getOggDurationSeconds(audio);
+    console.log(
+      `🎤 [WhatsApp:${userId}] Audio convertido: origen=${remoteAudio.extension}/${remoteAudio.buffer.length}B ` +
+      `→ ogg/opus ${audio.length}B, ${seconds}s`,
+    );
+    const sent = await s.socket.sendMessage(jid, {
       audio,
       mimetype: "audio/ogg; codecs=opus",
       ptt: true,
+      seconds,
     });
+    const am = sent?.message?.audioMessage;
+    console.log(
+      `🎤 [WhatsApp:${userId}] Audio enviado: id=${sent?.key?.id} mimetype=${am?.mimetype} ptt=${am?.ptt} ` +
+      `seconds=${am?.seconds} fileLength=${am?.fileLength} waveform=${am?.waveform ? am.waveform.length + "B" : "no"} ` +
+      `url=${am?.url ? "sí" : "NO"} directPath=${am?.directPath ? "sí" : "NO"}`,
+    );
+    return sent;
   }
   if (type === "file" && payload.files?.[0]?.url) {
     const file = payload.files[0];
@@ -1028,4 +1073,41 @@ export async function sendUserWhatsAppMessage(userId, phone, payload, expectedPh
     });
   }
   return s.socket.sendMessage(jid, { text });
+}
+
+/**
+ * Al arrancar el servidor, reactiva todas las sesiones de WhatsApp ya vinculadas
+ * (credenciales guardadas en MySQL) para recibir mensajes aunque el usuario no
+ * abra la app. Se escalona para no abrir decenas de sockets a la vez.
+ */
+export async function restoreSavedUserSessions({ staggerMs = 2000 } = {}) {
+  let rows;
+  try {
+    [rows] = await pool.execute(
+      `SELECT session_id, data_value FROM WhatsAppAuth
+       WHERE data_key = 'creds' AND session_id LIKE 'user:%'`,
+    );
+  } catch (error) {
+    console.error("❌ No se pudieron leer las sesiones de WhatsApp guardadas:", error.message);
+    return 0;
+  }
+  const linked = [];
+  for (const row of rows) {
+    try {
+      const creds = JSON.parse(row.data_value);
+      if (creds?.me?.id) linked.push(row.session_id.slice("user:".length));
+    } catch {
+      /* credenciales ilegibles: se ignoran */
+    }
+  }
+  console.log(`♻️ Restaurando ${linked.length} sesión(es) de WhatsApp vinculadas…`);
+  linked.forEach((userId, index) => {
+    setTimeout(() => {
+      stateFor(userId).everConnected = true;
+      start(userId, null, false).catch((error) => {
+        console.error(`❌ No se pudo restaurar WhatsApp del usuario ${userId}:`, error.message);
+      });
+    }, index * staggerMs);
+  });
+  return linked.length;
 }

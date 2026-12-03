@@ -26,9 +26,17 @@ const uploadImages = async (images) => {
   return Promise.all(uploadPromises);
 };
 
+// Cloudinary rechaza data URLs con parámetros MIME (p. ej. "audio/webm;codecs=opus").
+const normalizeAudioDataUrl = (source) => {
+  if (typeof source !== "string") return source;
+  const match = source.match(/^data:([^;,]+)((?:;[^;,=]+=[^;,]*)*)(;base64)?,/i);
+  if (!match) return source;
+  return `data:${match[1]}${match[3] || ""},${source.slice(match[0].length)}`;
+};
+
 const uploadAudio = async (audioBase64) => {
   try {
-    const result = await cloudinary.uploader.upload(audioBase64, {
+    const result = await cloudinary.uploader.upload(normalizeAudioDataUrl(audioBase64), {
       folder: "switchear/chat",
       resource_type: "video",
     });

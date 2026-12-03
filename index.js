@@ -11,7 +11,7 @@ import { dbReady } from "./services/libs/db.js";
 import { verifyEmailConnection } from "./services/libs/email.js"; // verifica SMTP
 import { registerSocketEvents } from "./services/socket/socketEvents.js";
 import { initWhatsApp, setSocketIO } from "./services/libs/whatsapp.js";
-import { setUserWhatsAppSocketIO } from "./services/libs/userWhatsAppManager.js";
+import { setUserWhatsAppSocketIO, restoreSavedUserSessions } from "./services/libs/userWhatsAppManager.js";
 
 dotenv.config();
 
@@ -33,6 +33,8 @@ const ORIGINS = [
   "http://127.0.0.1:5174",
   "http://localhost:5175",
   "http://127.0.0.1:5175",
+  "http://localhost:5176",
+  "http://127.0.0.1:5176",
   // Capacitor Android uses capacitor://localhost or https://localhost
   // depending on the WebView/runtime version. Keep both explicit.
   "capacitor://localhost",
@@ -133,6 +135,10 @@ initWhatsApp().catch((err) =>
 );
 
 server.listen(PORT, "0.0.0.0", () => {
+  // Reactivar sesiones de WhatsApp ya vinculadas, sin esperar a que el usuario abra la app.
+  restoreSavedUserSessions().catch((err) =>
+    console.error("❌ Error restaurando sesiones de WhatsApp:", err),
+  );
   console.log(`
 ┌────────────────────────────────────────────────────────┐
 │ 🚀 Switchear Server is running                         │
