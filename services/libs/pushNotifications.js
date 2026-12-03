@@ -139,6 +139,101 @@ export async function deletePushToken({ userId, token }) {
   );
 }
 
+export async function saveAdminPushToken({ adminId, token, platform = "android" }) {
+  const tokenHash = createHash("sha256").update(token).digest("hex");
+  await pool.execute(
+    `INSERT INTO AdminPushTokens (admin_id, token_hash, token, platform)
+     VALUES (?, ?, ?, ?)
+     ON DUPLICATE KEY UPDATE
+       admin_id = VALUES(admin_id),
+       token = VALUES(token),
+       platform = VALUES(platform),
+       updated_at = CURRENT_TIMESTAMP`,
+    [adminId, tokenHash, token, platform],
+  );
+}
+
+export async function deleteAdminPushToken({ adminId, token }) {
+  const tokenHash = createHash("sha256").update(token).digest("hex");
+  await pool.execute(
+    "DELETE FROM AdminPushTokens WHERE admin_id = ? AND token_hash = ?",
+    [adminId, tokenHash],
+  );
+}
+
+export async function sendAdminSupportNotification({ ticketId, userPhone }) {
+  const account = readFirebaseServiceAccount();
+  if (!account) {
+    if (!missingCredentialsWarningShown) {
+      console.warn(
+        "🔔 Notificaciones push desactivadas: configura credenciales de Firebase en el backend.",
+      );
+      missingCredentialsWarningShown = true;
+    }
+    return { sent: 0, skipped: true };
+  }
+
+  const [devices] = await pool.execute(
+    "SELECT token_hash, token FROM AdminPushTokens",
+  );
+  if (devices.length === 0) return { sent: 0, skipped: false };
+
+  const accessToken = await getAccessToken(account);
+  const results = await Promise.all(
+    devices.map(async ({ token_hash: tokenHash, token }) => {
+      const response = await fetch(
+        `https://fcm.googleapis.com/v1/projects/${encodeURIComponent(account.projectId)}/messages:send`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            message: {
+              token,
+              notification: {
+                title: "Nuevo mensaje de soporte",
+                body: "Hay un nuevo mensaje en una solicitud de soporte.",
+              },
+              data: {
+                type: "admin_support_message",
+                ticketId: String(ticketId),
+                phone: String(userPhone || ""),
+                title: "Nuevo mensaje de soporte",
+                body: "Hay un nuevo mensaje en una solicitud de soporte.",
+              },
+              android: {
+                priority: "HIGH",
+                notification: {
+                  channel_id: "admin_support",
+                  tag: `support-${ticketId}`,
+                },
+              },
+            },
+          }),
+        },
+      );
+
+      if (response.ok) return true;
+      const responseBody = await response.json().catch(() => null);
+      if (errorCodesFromFcmResponse(responseBody).includes("UNREGISTERED")) {
+        await pool.execute(
+          "DELETE FROM AdminPushTokens WHERE token_hash = ?",
+          [tokenHash],
+        );
+        return false;
+      }
+      console.error(
+        `❌ FCM no pudo enviar notificación Admin (HTTP ${response.status}):`,
+        responseBody?.error?.status || "respuesta no válida",
+      );
+      return false;
+    }),
+  );
+  return { sent: results.filter(Boolean).length, skipped: false };
+}
+
 export async function sendPushNotification({
   userId,
   title,

@@ -39,8 +39,11 @@ import {
 import { markMessagesAsReadFromSwitchear } from "../libs/whatsappSync.js";
 import {
   deletePushToken,
+  deleteAdminPushToken,
   isFirebasePushConfigured,
   savePushToken,
+  saveAdminPushToken,
+  sendAdminSupportNotification,
 } from "../libs/pushNotifications.js";
 
 const router = Router();
@@ -74,6 +77,12 @@ const validateSupportMessage = (message) =>
   message.trim().length > 0 &&
   message.trim().length <= 2000;
 
+function notifyAdminsOfSupportMessage(ticketId, userPhone) {
+  void sendAdminSupportNotification({ ticketId, userPhone }).catch((error) => {
+    console.error("No se pudo enviar el aviso push de soporte a Admin:", error);
+  });
+}
+
 async function getPublicSupportTicket(ticketId, token) {
   if (
     !/^\d+$/.test(String(ticketId)) ||
@@ -83,7 +92,7 @@ async function getPublicSupportTicket(ticketId, token) {
     return null;
   }
   const [tickets] = await pool.execute(
-    "SELECT id, status, access_token_hash FROM SupportTickets WHERE id = ?",
+    "SELECT id, user_phone, status, access_token_hash FROM SupportTickets WHERE id = ?",
     [ticketId],
   );
   if (!tickets.length) return null;
@@ -260,6 +269,7 @@ router.post("/support/tickets", supportLimiter, async (req, res) => {
       [ticketResult.insertId, message.trim()],
     );
     await connection.commit();
+    notifyAdminsOfSupportMessage(ticketResult.insertId, phone);
     return res.status(201).json({
       success: true,
       ticketId: String(ticketResult.insertId),
@@ -370,6 +380,7 @@ router.post(
         "UPDATE SupportTickets SET updated_at = CURRENT_TIMESTAMP WHERE id = ?",
         [ticket.id],
       );
+      notifyAdminsOfSupportMessage(ticket.id, ticket.user_phone);
       return res.status(201).json({ success: true });
     } catch (error) {
       console.error("No se pudo enviar el mensaje a soporte:", error);
@@ -412,6 +423,57 @@ router.post("/admin/login", async (req, res) => {
     res
       .status(500)
       .json({ success: false, error: "Error interno del servidor" });
+  }
+});
+
+router.post("/admin/push-tokens", checkAdminToken, async (req, res) => {
+  const { token, platform = "android" } = req.body || {};
+  if (
+    typeof token !== "string" ||
+    token.length < 20 ||
+    token.length > 4096 ||
+    platform !== "android"
+  ) {
+    return res.status(400).json({
+      success: false,
+      message: "Token de notificaciones o plataforma no válidos.",
+    });
+  }
+
+  try {
+    await saveAdminPushToken({
+      adminId: req.admin.id,
+      token,
+      platform,
+    });
+    return res.json({ success: true });
+  } catch (error) {
+    console.error("No se pudo registrar token push de Admin:", error);
+    return res.status(500).json({
+      success: false,
+      message: "No se pudo registrar este dispositivo Admin para notificaciones.",
+    });
+  }
+});
+
+router.delete("/admin/push-tokens", checkAdminToken, async (req, res) => {
+  const { token } = req.body || {};
+  if (typeof token !== "string" || token.length < 20 || token.length > 4096) {
+    return res.status(400).json({
+      success: false,
+      message: "Token de notificaciones no válido.",
+    });
+  }
+
+  try {
+    await deleteAdminPushToken({ adminId: req.admin.id, token });
+    return res.json({ success: true });
+  } catch (error) {
+    console.error("No se pudo retirar token push de Admin:", error);
+    return res.status(500).json({
+      success: false,
+      message: "No se pudo retirar este dispositivo Admin de las notificaciones.",
+    });
   }
 });
 

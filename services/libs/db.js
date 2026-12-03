@@ -311,6 +311,20 @@ const tables = async () => {
 
   await db.peticion(
     "CREATE_TABLE",
+    "AdminPushTokens",
+    `id INT AUTO_INCREMENT PRIMARY KEY,
+    admin_id INT NOT NULL,
+    token_hash CHAR(64) NOT NULL UNIQUE,
+    token TEXT NOT NULL,
+    platform VARCHAR(20) NOT NULL DEFAULT 'android',
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    INDEX idx_admin_push_tokens_admin (admin_id),
+    FOREIGN KEY (admin_id) REFERENCES Admins(id) ON DELETE CASCADE`,
+  );
+
+  await db.peticion(
+    "CREATE_TABLE",
     "AdminUserReports",
     `id INT AUTO_INCREMENT PRIMARY KEY,
     reported_user_id INT NOT NULL,

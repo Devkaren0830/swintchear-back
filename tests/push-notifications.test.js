@@ -10,8 +10,11 @@ vi.mock("../services/libs/db.js", () => ({
 }));
 
 import {
+  deleteAdminPushToken,
   deletePushToken,
+  saveAdminPushToken,
   savePushToken,
+  sendAdminSupportNotification,
   sendPushNotification,
 } from "../services/libs/pushNotifications.js";
 
@@ -157,5 +160,80 @@ describe("push notifications", () => {
       icon: "ic_stat_switchear",
       tag: "573001234567",
     });
+  });
+
+  it("stores and removes Admin device tokens independently from user tokens", async () => {
+    await saveAdminPushToken({
+      adminId: 4,
+      token: "fcm-admin-device-registration-token-123456",
+    });
+    await deleteAdminPushToken({
+      adminId: 4,
+      token: "fcm-admin-device-registration-token-123456",
+    });
+
+    expect(executeMock).toHaveBeenNthCalledWith(
+      1,
+      expect.stringContaining("INSERT INTO AdminPushTokens"),
+      expect.arrayContaining([
+        4,
+        expect.stringMatching(/^[a-f0-9]{64}$/),
+        "fcm-admin-device-registration-token-123456",
+        "android",
+      ]),
+    );
+    expect(executeMock).toHaveBeenNthCalledWith(
+      2,
+      "DELETE FROM AdminPushTokens WHERE admin_id = ? AND token_hash = ?",
+      [4, expect.stringMatching(/^[a-f0-9]{64}$/)],
+    );
+  });
+
+  it("sends support alerts to Admin devices without including message contents", async () => {
+    const generatedKeyPair = generateKeyPairSync("rsa", {
+      modulusLength: 2048,
+      privateKeyEncoding: { type: "pkcs8", format: "pem" },
+      publicKeyEncoding: { type: "spki", format: "pem" },
+    });
+    privateKey = generatedKeyPair.privateKey;
+    vi.stubEnv(
+      "FIREBASE_CLIENT_EMAIL",
+      "admin-push-test@switchear-test.iam.gserviceaccount.com",
+    );
+    vi.stubEnv("FIREBASE_PRIVATE_KEY", privateKey);
+
+    executeMock.mockResolvedValueOnce([
+      [{
+        token_hash: "admin-hashed-token",
+        token: "fcm-admin-device-registration-token-123456",
+      }],
+    ]);
+    globalThis.fetch = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ access_token: "test-access-token", expires_in: 3600 }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ name: "projects/switchear-test/messages/3" }),
+      });
+
+    await expect(
+      sendAdminSupportNotification({ ticketId: 12, userPhone: "+573001234567" }),
+    ).resolves.toEqual({ sent: 1, skipped: false });
+
+    const [, request] = globalThis.fetch.mock.calls[1];
+    const body = JSON.parse(request.body);
+    expect(body.message.notification).toEqual({
+      title: "Nuevo mensaje de soporte",
+      body: "Hay un nuevo mensaje en una solicitud de soporte.",
+    });
+    expect(body.message.data).toMatchObject({
+      type: "admin_support_message",
+      ticketId: "12",
+      phone: "+573001234567",
+    });
+    expect(JSON.stringify(body.message)).not.toContain("contenido privado");
   });
 });
