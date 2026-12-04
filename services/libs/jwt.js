@@ -55,7 +55,7 @@ export const generateAdminToken = (adminData) => {
     };
 
     const token = jwt.sign(payload, process.env.JWT_SECRET, {
-      expiresIn: "1d",
+      expiresIn: "30d",
     });
 
     return "Bearer " + token;
