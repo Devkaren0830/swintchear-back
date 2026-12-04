@@ -4,6 +4,7 @@ import { decodeToken } from "../libs/jwt.js";
 import {
   normalizePhoneNumber,
   sendUserWhatsAppMessage,
+  getUserWhatsAppStatus,
   setUserWhatsAppDeliveryProcessor,
 } from "../libs/userWhatsAppManager.js";
 
@@ -77,8 +78,9 @@ const processPendingWhatsAppMessages = async (userId, io) => {
       );
       emitStatus("sent");
     } catch (error) {
+      // Sin WhatsApp conectado el mensaje ya no se reintenta: queda como "not_connected".
       const isNotReady = error.code === "WHATSAPP_NOT_READY";
-      const status = isNotReady ? "pending" : "failed";
+      const status = isNotReady ? "not_connected" : "failed";
       await pool.execute(
         `UPDATE Messages
          SET whatsapp_delivery_status = ?, whatsapp_delivery_error = ?
@@ -87,8 +89,8 @@ const processPendingWhatsAppMessages = async (userId, io) => {
       );
       emitStatus(status, error.message);
       if (isNotReady) {
-        console.log(`⏸️ [Cola WhatsApp] Mensaje ${message.id} en pausa (no listo): ${error.message}`);
-        break;
+        console.log(`⏹️ [Cola WhatsApp] Mensaje ${message.id} no enviado (WhatsApp no conectado): ${error.message}`);
+        continue;
       }
       console.error(
         `No se pudo entregar a WhatsApp el mensaje ${message.id}:`,
@@ -338,6 +340,13 @@ export function registerSocketEvents(io) {
               || (msgType === "audio" && msgAudio)
               || (msgType === "file" && msgFiles?.length)
             );
+          const senderWhatsAppConnected =
+            getUserWhatsAppStatus(socket.user.id).status === "connected";
+          const initialDeliveryStatus = !shouldDeliverToWhatsApp
+            ? "not_required"
+            : senderWhatsAppConnected
+              ? "pending"
+              : "not_connected";
 
           // 1. Guardar en la base de datos
           const normalizedClientMessageId = typeof clientMessageId === "string"
@@ -358,7 +367,7 @@ export function registerSocketEvents(io) {
               msgFiles ? JSON.stringify(msgFiles) : null,
               replyToId || null,
               normalizedClientMessageId,
-              shouldDeliverToWhatsApp ? "pending" : "not_required",
+              initialDeliveryStatus,
               msgImages ? JSON.stringify(msgImages) : null,
             ],
           );
@@ -367,7 +376,7 @@ export function registerSocketEvents(io) {
             [result.insertId],
           );
           const deliveryStatus = deliveryRows[0]?.whatsapp_delivery_status
-            || (shouldDeliverToWhatsApp ? "pending" : "not_required");
+            || initialDeliveryStatus;
 
           let message = {
             id: result.insertId,

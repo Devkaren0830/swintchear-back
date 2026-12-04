@@ -32,6 +32,7 @@ vi.mock("../services/utils/cloudinaryUpload.js", () => ({
 vi.mock("../services/libs/userWhatsAppManager.js", () => ({
   normalizePhoneNumber: (phone) => phone,
   sendUserWhatsAppMessage: sendWhatsAppMock,
+  getUserWhatsAppStatus: () => ({ status: "connected" }),
   setUserWhatsAppDeliveryProcessor: setProcessorMock,
 }));
 
@@ -240,36 +241,24 @@ describe("WhatsApp delivery outbox", () => {
     expect(outboxStatus).toBe("sent");
   });
 
-  it("retries the first send after WhatsApp reconnects and does not resend once accepted", async () => {
+  it("marks the first send as not_connected when WhatsApp is not ready and does not retry it", async () => {
     const { io, socket } = await setup();
     const notReady = Object.assign(
       new Error("WhatsApp perdió la conexión"),
       { code: "WHATSAPP_NOT_READY" },
     );
-    sendWhatsAppMock.mockRejectedValueOnce(notReady).mockResolvedValueOnce({
-      key: { id: "wa-message-41" },
-    });
+    sendWhatsAppMock.mockRejectedValueOnce(notReady);
 
     await sendFirstMessage(socket);
-    expect(outboxStatus).toBe("pending");
+    expect(outboxStatus).toBe("not_connected");
     expect(io.roomFor(`user:${socket.user.id}`).emit).toHaveBeenCalledWith(
       "whatsapp_delivery_status",
-      expect.objectContaining({ messageId: deliveryRow.id, status: "pending" }),
+      expect.objectContaining({ messageId: deliveryRow.id, status: "not_connected" }),
     );
 
     const processOnReconnect = setProcessorMock.mock.calls.at(-1)[0];
     await processOnReconnect(String(socket.user.id));
-    expect(outboxStatus).toBe("sent");
-    expect(sendWhatsAppMock).toHaveBeenCalledTimes(2);
-    expect(sendWhatsAppMock).toHaveBeenLastCalledWith(
-      String(socket.user.id),
-      RECEIVER_PHONE,
-      expect.objectContaining({ text: deliveryRow.text }),
-      SENDER_PHONE,
-    );
-
-    await processOnReconnect(String(socket.user.id));
-    expect(sendWhatsAppMock).toHaveBeenCalledTimes(2);
+    expect(sendWhatsAppMock).toHaveBeenCalledTimes(1);
   });
 
   it("does not automatically retry an ambiguous permanent send error", async () => {
